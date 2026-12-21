@@ -1,0 +1,300 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+class Preprocessor:
+    def __init__(self, fname: str, **kwargs):
+        self.raw = pd.read_excel(fname, **kwargs)
+        self.data = self.raw.copy()
+
+    def encode(self, kind: str, column: str):
+        if kind not in ('label', 'onehot'):
+            raise ValueError(f"Invalid encoder type: {kind}. Must be 'label' or 'onehot'.")
+
+        if kind == 'label':
+            categories = self.data[column].dropna().unique()
+            cat_map = {cat: i for i, cat in enumerate(categories)}
+            new = self.data[column].map(cat_map).to_frame()
+
+        elif kind == 'onehot':
+            categories = self.data[column].dropna().unique()
+            new = pd.DataFrame(index=self.data.index)
+            for cat in categories:
+                new[cat] = (self.data[column] == cat).astype(int)
+
+        return new
+
+    def scale(self, kind: str):
+        if kind not in ('strd', 'minmax'):
+            raise ValueError(f"Invalid scaler type: {kind}. Must be 'strd' or 'minmax'.")
+
+        num = self.data.select_dtypes(include="number")
+        if kind == 'strd':
+            std = num.std().replace(0, np.nan)
+            return (num - num.mean()) / std
+        else:
+            denom = (num.max() - num.min()).replace(0, np.nan)
+            return (num - num.min()) / denom
+
+    def plot(self, x: str, y: str, c: str = 'b'):
+        fig, ax = plt.subplots()
+        ax.plot(self.data[x], self.data[y], f'{c}x', label='data')
+        ax.set_xlabel(x)
+        ax.set_ylabel(y)
+        ax.legend()
+        return fig, ax
+
+    def distance(self, index_1: int, index_2: int) -> float:
+        num = self.data.select_dtypes(include="number")
+        return float(np.sqrt(np.sum((num.iloc[index_1] - num.iloc[index_2]) ** 2)))
+
+
+class CleaningPreprocessor(Preprocessor):
+    def __init__(self, fname: str, **kwargs):
+        super().__init__(fname, **kwargs)
+
+    def clean_missing(self, markers: list):
+        self.data = self.data.replace(markers, np.nan)
+        return self.data
+
+    def clean_numeric(self, columns: list, units: list = None):
+        for col in columns:
+            if col in self.data.columns:
+                self.data[col] = self._convert_to_number(self.data[col], units=units)
+        return self.data
+
+    def _convert_to_number(self, column, units: list = None):
+        s = column.astype(str).str.strip()
+        s = s.str.replace('~', '', regex=False)
+        for unit in (units or []):
+            s = s.str.replace(unit, '', regex=False)
+        s = s.str.replace(',', '.', regex=False)
+        return pd.to_numeric(s, errors='coerce')
+
+    def convert_angstrom_to_pm(self, column: str, threshold: float = 50.0):
+        """Convert atomic radii mistakenly stored in Angstroms (< threshold) to pm."""
+        if column in self.data.columns:
+            mask = self.data[column] < threshold
+            count = mask.sum()
+            if count > 0:
+                self.data.loc[mask, column] = self.data.loc[mask, column] * 100.0
+                print(f"{column}: converted {count} value(s) from Angstroms to pm")
+        return self.data
+
+    def repair_from_elements(self, elements_df: pd.DataFrame):
+        """Fill missing solvent/solute element properties from the reference sheet."""
+        el_map = elements_df.set_index('element')
+
+        lookups = {
+            'r_solvent_pm': ('solvent', 'radius_pm'),
+            'chi_solvent': ('solvent', 'electronegativity'),
+            'valence_solvent': ('solvent', 'valence'),
+            'G_solvent_GPa': ('solvent', 'shear_modulus_GPa'),
+            'Tm_solvent_K': ('solvent', 'melting_point_K'),
+            'density_solvent_g_cm3': ('solvent', 'density_g_cm3'),
+            'r_solute_pm': ('solute', 'radius_pm'),
+            'chi_solute': ('solute', 'electronegativity'),
+            'valence_solute': ('solute', 'valence'),
+        }
+
+        for col, (key_col, ref_col) in lookups.items():
+            if col in self.data.columns and key_col in self.data.columns:
+                n_missing = self.data[col].isna().sum()
+                if n_missing > 0:
+                    repaired = self.data[key_col].map(el_map[ref_col])
+                    self.data[col] = self.data[col].fillna(repaired)
+                    n_after = self.data[col].isna().sum()
+                    print(f"{col}: repaired {n_missing - n_after} missing value(s) from elements sheet")
+        return self.data
+
+    def clean_duplicates(self, subset: str = None):
+        self.data = self.data.drop_duplicates()
+        if subset is not None and subset in self.data.columns:
+            near = self.data[self.data.duplicated(subset=subset, keep=False)].sort_values(subset)
+            if not near.empty:
+                print(f"Found {len(near)} near-duplicate rows sharing '{subset}':")
+                print(near[[subset, 'solvent', 'solute', 'solute_at_pct', 'solid_solution', 'strength_increase_MPa']])
+        return self.data
+
+    def clean_categories(self, column: str, mapping: dict):
+        mapping = mapping.get(column, mapping) if column in mapping else mapping
+        mapping = {str(k).strip().lower(): v for k, v in mapping.items()}
+
+        original = self.data[column].copy()
+        normalised = (
+            original.astype("string")
+            .str.strip()
+            .str.lower()
+            .str.replace(r"\s+", " ", regex=True)
+        )
+        self.data[column] = normalised.map(mapping)
+
+        unmapped = sorted(set(normalised.dropna()) - set(mapping.keys()))
+        if unmapped:
+            raise ValueError(f"Unmapped values in {column}: {unmapped}")
+
+        changed = (
+            original.astype(object).fillna("__MISSING__")
+            != self.data[column].astype(object).fillna("__MISSING__")
+        ).sum()
+        print(f"{column}: mapped and normalized {changed} value(s)")
+        print(f"unique {column} values:", sorted(self.data[column].dropna().unique()))
+        return self.data
+
+    def clean_impossible(self, column: str, low: float, high: float):
+        if column in self.data.columns:
+            self.data.loc[self.data[column] < low, column] = np.nan
+            self.data.loc[self.data[column] > high, column] = np.nan
+        return self.data
+
+    def average_duplicates(self, id_column: str):
+        if id_column is not None and id_column in self.data.columns:
+            num_cols = self.data.select_dtypes(include="number").columns.tolist()
+            other_cols = [c for c in self.data.columns if c not in num_cols and c != id_column]
+            agg = {c: 'mean' for c in num_cols}
+            agg.update({c: 'first' for c in other_cols})
+            before = len(self.data)
+            self.data = self.data.groupby(id_column, as_index=False).agg(agg)
+            print(f"{id_column}: averaged duplicates ({before} -> {len(self.data)} rows)")
+        return self.data
+
+    def impute_missing(self, columns: list = None, strategy: str = 'median'):
+        target_cols = columns if columns is not None else self.data.select_dtypes(include="number").columns
+        for col in target_cols:
+            if col in self.data.columns:
+                n_missing = self.data[col].isna().sum()
+                if n_missing > 0:
+                    fill_val = self.data[col].median() if strategy == 'median' else self.data[col].mean()
+                    self.data[col] = self.data[col].fillna(fill_val)
+                    print(f"{col}: imputed {n_missing} missing value(s) with {strategy} ({fill_val:.4f})")
+        return self.data
+
+    def clean(
+        self,
+        markers: list,
+        numeric: list,
+        ranges: dict = None,
+        categories_map: dict = None,
+        target: str = None,
+        id_column: str = None,
+        units: list = None,
+        drop_cols: list = None,
+        elements_df: pd.DataFrame = None,
+        angstrom_col: str = None,
+        average_dups: bool = False,
+        impute_cols: list = None,
+        impute_strategy: str = None,
+    ):
+        self.clean_missing(markers)
+
+        if categories_map:
+            for col, mapping in categories_map.items():
+                if col in self.data.columns:
+                    self.clean_categories(column=col, mapping=mapping)
+
+        self.clean_numeric(numeric, units=units)
+
+        if angstrom_col is not None:
+            self.convert_angstrom_to_pm(angstrom_col)
+
+        if elements_df is not None:
+            self.repair_from_elements(elements_df)
+
+        self.clean_duplicates(subset=id_column)
+
+        if ranges:
+            for col, (low, high) in ranges.items():
+                self.clean_impossible(column=col, low=low, high=high)
+
+        if drop_cols:
+            existing = [c for c in drop_cols if c in self.data.columns]
+            self.data = self.data.drop(columns=existing)
+
+        if target is not None:
+            self.data = self.data.dropna(subset=[target])
+
+        if average_dups and id_column is not None:
+            self.average_duplicates(id_column)
+
+        if impute_strategy is not None:
+            self.impute_missing(columns=impute_cols, strategy=impute_strategy)
+
+        return self.data
+
+    def suspicious_columns(self, target: str, threshold: float = 0.98):
+        numeric = self.data.select_dtypes(include="number")
+        if target not in numeric.columns:
+            raise ValueError(f"Target '{target}' is not numeric")
+
+        correlation = numeric.corr()
+        input_columns = [col for col in numeric.columns if col != target]
+
+        leaks = [col for col in input_columns if abs(correlation.loc[col, target]) > threshold]
+        redundant = [
+            (col_1, col_2)
+            for i, col_1 in enumerate(input_columns)
+            for col_2 in input_columns[i + 1:]
+            if abs(correlation.loc[col_1, col_2]) > threshold
+        ]
+        return leaks, redundant
+
+FNAME = 'velodrome_alloys.xlsx'
+MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing']
+
+STRUCTURE_MAP = {
+    'fcc': 'FCC', 'bcc': 'BCC', 'hcp': 'HCP',
+    'dia': 'DIA', 'tet': 'TET', 'cub': 'CUB',
+}
+SOLID_SOLUTION_MAP = {
+    'yes': 1, 'y': 1, '1': 1, 'single phase': 1, 'true': 1,
+    'no': 0, 'n': 0, '0': 0, 'two-phase': 0, 'false': 0,
+}
+
+NUMERIC_COLS = [
+    'solute_at_pct', 'r_solvent_pm', 'chi_solvent', 'valence_solvent',
+    'r_solute_pm', 'chi_solute', 'valence_solute', 'G_solvent_GPa',
+    'Tm_solvent_K', 'density_solvent_g_cm3', 'anneal_T_C',
+    'strength_increase_MPa', 'qc_strength_check_MPa', 'r_solute_A',
+]
+
+# Load reference sheet
+elements_df = pd.read_excel(FNAME, sheet_name='elements')
+
+# 1. Samples (Part 1: classification on solid_solution; Part 2: filter to solid_solution == 1 for strength_increase_MPa)
+p_samples = CleaningPreprocessor(FNAME, sheet_name='samples')
+p_samples.clean(
+    target='solid_solution',
+    markers=MISSING_MARKERS,
+    numeric=NUMERIC_COLS,
+    angstrom_col='r_solute_pm',
+    elements_df=elements_df,
+    categories_map={
+        'solid_solution': SOLID_SOLUTION_MAP,
+        'structure_solvent': STRUCTURE_MAP,
+        'structure_solute': STRUCTURE_MAP,
+    },
+    ranges={'solute_at_pct': (0, 100)},
+    id_column='sample_id',
+    drop_cols=['qc_strength_check_MPa', 'r_solute_A', 'furnace_id', 'supplier', 'date_tested', 'anneal_T_C'],
+    average_dups=True,
+    impute_cols=['solute_at_pct'],  # leave strength_increase_MPa alone (only applies to solid solutions!)
+    impute_strategy='median',
+)
+leaks, redundant = p_samples.suspicious_columns(target='solid_solution')
+print("Samples leaks:", leaks, "| redundant:", redundant)
+
+# 2. Candidates (Part 3: no target column)
+p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates')
+p_cand.clean(
+    markers=MISSING_MARKERS,
+    numeric=[c for c in NUMERIC_COLS if c in pd.read_excel(FNAME, sheet_name='candidates', nrows=0).columns],
+    angstrom_col='r_solute_pm',
+    elements_df=elements_df,
+    categories_map={
+        'structure_solvent': STRUCTURE_MAP,
+        'structure_solute': STRUCTURE_MAP,
+    },
+    ranges={'solute_at_pct': (0, 100)},
+    id_column='candidate_id',
+)
