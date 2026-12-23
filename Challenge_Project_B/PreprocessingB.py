@@ -12,12 +12,12 @@ class Preprocessor:
         if kind not in ('label', 'onehot'):
             raise ValueError(f"Invalid encoder type: {kind}. Must be 'label' or 'onehot'.")
 
-        if kind == 'label':
+        if kind == 'label': # Holds a key for each unique category and maps it to an integer
             categories = self.data[column].dropna().unique()
             cat_map = {cat: i for i, cat in enumerate(categories)}
             new = self.data[column].map(cat_map).to_frame()
 
-        elif kind == 'onehot':
+        elif kind == 'onehot': # Creates a new column for each unique category, with 1 if the row is in that category and 0 otherwise
             categories = self.data[column].dropna().unique()
             new = pd.DataFrame(index=self.data.index)
             for cat in categories:
@@ -30,11 +30,11 @@ class Preprocessor:
             raise ValueError(f"Invalid scaler type: {kind}. Must be 'strd' or 'minmax'.")
 
         num = self.data.select_dtypes(include="number")
-        if kind == 'strd':
+        if kind == 'strd': # Z-score scaling
             std = num.std().replace(0, np.nan)
             return (num - num.mean()) / std
-        else:
-            denom = (num.max() - num.min()).replace(0, np.nan)
+        else: # Min-Max scaling
+            denom = (num.max() - num.min()).replace(0, np.nan) 
             return (num - num.min()) / denom
 
     def plot(self, x: str, y: str, c: str = 'b'):
@@ -54,36 +54,33 @@ class CleaningPreprocessor(Preprocessor):
     def __init__(self, fname: str, **kwargs):
         super().__init__(fname, **kwargs)
 
-    def clean_missing(self, markers: list):
+    def clean_missing(self, markers: list): # Values matching with associated markers will be replaced with NaN
         self.data = self.data.replace(markers, np.nan)
         return self.data
 
-    def clean_numeric(self, columns: list, units: list = None):
+    def clean_numeric(self, columns: list, units: list = None): # Convert columns to numeric, replacing non-numeric values with NaN
         for col in columns:
             if col in self.data.columns:
                 self.data[col] = self._convert_to_number(self.data[col], units=units)
         return self.data
 
-    def _convert_to_number(self, column, units: list = None):
-        s = column.astype(str).str.strip()
+    def _convert_to_number(self, column, units: list = None): # Standardizing numeric values
+        s = column.astype(str).str.strip() # Convert to string and remove leading/trailing whitespace
         s = s.str.replace('~', '', regex=False)
         for unit in (units or []):
-            s = s.str.replace(unit, '', regex=False)
+            s = s.str.replace(unit, '', regex=False) # Remove specified units
         s = s.str.replace(',', '.', regex=False)
-        return pd.to_numeric(s, errors='coerce')
+        return pd.to_numeric(s, errors='coerce') # Convert to numeric, coercing errors to NaN
 
-    def convert_angstrom_to_pm(self, column: str, threshold: float = 50.0):
-        """Convert atomic radii mistakenly stored in Angstroms (< threshold) to pm."""
+    def convert_angstrom_to_pm(self, column: str, threshold: float = 50.0): # Convert Angstroms to picometers by comparing to threshold value
         if column in self.data.columns:
             mask = self.data[column] < threshold
             count = mask.sum()
             if count > 0:
                 self.data.loc[mask, column] = self.data.loc[mask, column] * 100.0
-                print(f"{column}: converted {count} value(s) from Angstroms to pm")
         return self.data
 
-    def repair_from_elements(self, elements_df: pd.DataFrame):
-        """Fill missing solvent/solute element properties from the reference sheet."""
+    def repair_from_elements(self, elements_df: pd.DataFrame): # Convert element properties from reference sheet to fill missing values in the main dataset
         el_map = elements_df.set_index('element')
 
         lookups = {
@@ -98,7 +95,7 @@ class CleaningPreprocessor(Preprocessor):
             'valence_solute': ('solute', 'valence'),
         }
 
-        for col, (key_col, ref_col) in lookups.items():
+        for col, (key_col, ref_col) in lookups.items(): # Repair missing values in the main dataset by mapping from the reference sheet based on element properties
             if col in self.data.columns and key_col in self.data.columns:
                 n_missing = self.data[col].isna().sum()
                 if n_missing > 0:
@@ -108,7 +105,7 @@ class CleaningPreprocessor(Preprocessor):
                     print(f"{col}: repaired {n_missing - n_after} missing value(s) from elements sheet")
         return self.data
 
-    def clean_duplicates(self, subset: str = None):
+    def clean_duplicates(self, subset: str = None): # Remove duplicate rows
         self.data = self.data.drop_duplicates()
         if subset is not None and subset in self.data.columns:
             near = self.data[self.data.duplicated(subset=subset, keep=False)].sort_values(subset)
@@ -117,7 +114,7 @@ class CleaningPreprocessor(Preprocessor):
                 print(near[[subset, 'solvent', 'solute', 'solute_at_pct', 'solid_solution', 'strength_increase_MPa']])
         return self.data
 
-    def clean_categories(self, column: str, mapping: dict):
+    def clean_categories(self, column: str, mapping: dict): # Normalize and map categorical values to a standard format
         mapping = mapping.get(column, mapping) if column in mapping else mapping
         mapping = {str(k).strip().lower(): v for k, v in mapping.items()}
 
@@ -142,13 +139,13 @@ class CleaningPreprocessor(Preprocessor):
         print(f"unique {column} values:", sorted(self.data[column].dropna().unique()))
         return self.data
 
-    def clean_impossible(self, column: str, low: float, high: float):
+    def clean_impossible(self, column: str, low: float, high: float): # Remove impossible values in a column
         if column in self.data.columns:
             self.data.loc[self.data[column] < low, column] = np.nan
             self.data.loc[self.data[column] > high, column] = np.nan
         return self.data
 
-    def average_duplicates(self, id_column: str):
+    def average_duplicates(self, id_column: str): # Average duplicate rows based on a specified column
         if id_column is not None and id_column in self.data.columns:
             num_cols = self.data.select_dtypes(include="number").columns.tolist()
             other_cols = [c for c in self.data.columns if c not in num_cols and c != id_column]
@@ -156,10 +153,9 @@ class CleaningPreprocessor(Preprocessor):
             agg.update({c: 'first' for c in other_cols})
             before = len(self.data)
             self.data = self.data.groupby(id_column, as_index=False).agg(agg)
-            print(f"{id_column}: averaged duplicates ({before} -> {len(self.data)} rows)")
         return self.data
 
-    def impute_missing(self, columns: list = None, strategy: str = 'median'):
+    def impute_missing(self, columns: list = None, strategy: str = 'median'): # Impute missing values in specified columns using the median
         target_cols = columns if columns is not None else self.data.select_dtypes(include="number").columns
         for col in target_cols:
             if col in self.data.columns:
@@ -222,7 +218,7 @@ class CleaningPreprocessor(Preprocessor):
 
         return self.data
 
-    def suspicious_columns(self, target: str, threshold: float = 0.98):
+    def suspicious_columns(self, target: str, threshold: float = 0.98): # Identify columns that are highly correlated with the target or each other (indicates data leakage or redundancy)
         numeric = self.data.select_dtypes(include="number")
         if target not in numeric.columns:
             raise ValueError(f"Target '{target}' is not numeric")
@@ -258,10 +254,9 @@ NUMERIC_COLS = [
     'strength_increase_MPa', 'qc_strength_check_MPa', 'r_solute_A',
 ]
 
-# Load reference sheet
-elements_df = pd.read_excel(FNAME, sheet_name='elements')
+elements_df = pd.read_excel(FNAME, sheet_name='elements') # Reference sheet
 
-p_samples = CleaningPreprocessor(FNAME, sheet_name='samples')
+p_samples = CleaningPreprocessor(FNAME, sheet_name='samples') # Samples sheet
 p_samples.clean(
     target='solid_solution',
     markers=MISSING_MARKERS,
@@ -283,7 +278,7 @@ p_samples.clean(
 leaks, redundant = p_samples.suspicious_columns(target='solid_solution')
 print("Samples leaks:", leaks, "| redundant:", redundant)
 
-p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates')
+p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates') # Candidates sheet
 p_cand.clean(
     markers=MISSING_MARKERS,
     numeric=[c for c in NUMERIC_COLS if c in pd.read_excel(FNAME, sheet_name='candidates', nrows=0).columns],

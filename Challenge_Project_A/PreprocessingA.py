@@ -12,12 +12,12 @@ class Preprocessor:
         if kind not in ('label', 'onehot'):
             raise ValueError(f"Invalid encoder type: {kind}. Must be 'label' or 'onehot'.")
 
-        if kind == 'label':
+        if kind == 'label': # Holds a key for each category and maps it to an integer
             categories = self.data[column].dropna().unique()
             cat_map = {cat: i for i, cat in enumerate(categories)}
             new = self.data[column].map(cat_map).to_frame()
 
-        elif kind == 'onehot':
+        elif kind == 'onehot': # Creates a new column for each category, with 1 if the row is in that category and 0 otherwise
             categories = self.data[column].dropna().unique()
             new = pd.DataFrame(index=self.data.index)
             for cat in categories:
@@ -30,10 +30,10 @@ class Preprocessor:
             raise ValueError(f"Invalid scaler type: {kind}. Must be 'strd' or 'minmax'.")
 
         num = self.data.select_dtypes(include="number")
-        if kind == 'strd':
+        if kind == 'strd': # Z-score scaling
             std = num.std().replace(0, np.nan)
             return (num - num.mean()) / std
-        else:
+        else: # Min-max scaling
             denom = (num.max() - num.min()).replace(0, np.nan)
             return (num - num.min()) / denom
 
@@ -54,26 +54,25 @@ class CleaningPreprocessor(Preprocessor):
     def __init__(self, fname: str, **kwargs):
         super().__init__(fname, **kwargs)
 
-    def clean_missing(self, markers: list):
+    def clean_missing(self, markers: list): # Values matching with associated markers will be replaced with NaN
         self.data = self.data.replace(markers, np.nan)
         return self.data
 
-    def clean_numeric(self, columns: list, units: list = None):
+    def clean_numeric(self, columns: list, units: list = None): # Convert columns to numeric, replacing non-numeric values with NaN
         for col in columns:
             if col in self.data.columns:
                 self.data[col] = self._convert_to_number(self.data[col], units=units)
         return self.data
 
-    def _convert_to_number(self, column, units: list = None):
-        s = column.astype(str).str.strip()
+    def _convert_to_number(self, column, units: list = None): # Standardizing numeric values
+        s = column.astype(str).str.strip() # Convert to string and remove leading/trailing whitespace
         s = s.str.replace('~', '', regex=False)
         for unit in (units or []):
             s = s.str.replace(unit, '', regex=False)
         s = s.str.replace(',', '.', regex=False)
-        return pd.to_numeric(s, errors='coerce')
+        return pd.to_numeric(s, errors='coerce') # Convert to numeric, coercing errors to NaN
 
-    def convert_kelvin_to_celsius(self, columns_thresholds: dict):
-        """Convert values above a threshold from Kelvin to Celsius."""
+    def convert_kelvin_to_celsius(self, columns_thresholds: dict): # Convert Kelvin to Celsius by comparing to threshold value
         for col, threshold in columns_thresholds.items():
             if col in self.data.columns:
                 mask = self.data[col] > threshold
@@ -83,8 +82,8 @@ class CleaningPreprocessor(Preprocessor):
                     print(f"{col}: converted {count} Kelvin value(s) (> {threshold}) to Celsius")
         return self.data
 
-    def clean_duplicates(self, subset: str = None):
-        self.data = self.data.drop_duplicates()  # remove exact duplicates first
+    def clean_duplicates(self, subset: str = None): # Remove duplicate rows
+        self.data = self.data.drop_duplicates()
         if subset is not None and subset in self.data.columns:
             near = self.data[self.data.duplicated(subset=subset, keep=False)].sort_values(subset)
             if not near.empty:
@@ -92,7 +91,7 @@ class CleaningPreprocessor(Preprocessor):
                 print(near)
         return self.data
 
-    def clean_categories(self, column: str, mapping: dict):
+    def clean_categories(self, column: str, mapping: dict): # Normalize and map categorical values to a standard format
         mapping = mapping.get(column, mapping) if column in mapping else mapping
         mapping = {str(k).strip().lower(): v for k, v in mapping.items()}
 
@@ -117,14 +116,13 @@ class CleaningPreprocessor(Preprocessor):
         print(f"unique {column} values:", sorted(self.data[column].dropna().unique()))
         return self.data
 
-    def clean_impossible(self, column: str, low: float, high: float):
+    def clean_impossible(self, column: str, low: float, high: float): # Remove impossible values in a column
         if column in self.data.columns:
             self.data.loc[self.data[column] < low, column] = np.nan
             self.data.loc[self.data[column] > high, column] = np.nan
         return self.data
 
-    def average_duplicates(self, id_column: str):
-        """Collapse rows sharing id_column by averaging numeric columns."""
+    def average_duplicates(self, id_column: str): # Average duplicate rows based on a specified column
         if id_column is not None and id_column in self.data.columns:
             num_cols = self.data.select_dtypes(include="number").columns.tolist()
             other_cols = [c for c in self.data.columns if c not in num_cols and c != id_column]
@@ -135,8 +133,7 @@ class CleaningPreprocessor(Preprocessor):
             print(f"{id_column}: averaged duplicates ({before} -> {len(self.data)} rows)")
         return self.data
 
-    def impute_missing(self, strategy: str = 'median'):
-        """Impute remaining NaNs in numeric columns using 'median' or 'mean'."""
+    def impute_missing(self, strategy: str = 'median'): # Impute missing values in specified columns using the median
         num_cols = self.data.select_dtypes(include="number").columns
         for col in num_cols:
             n_missing = self.data[col].isna().sum()
@@ -193,7 +190,7 @@ class CleaningPreprocessor(Preprocessor):
 
         return self.data
 
-    def suspicious_columns(self, target: str, threshold: float = 0.98):
+    def suspicious_columns(self, target: str, threshold: float = 0.98): # Identify columns that are highly correlated with the target or each other (indicates data leakage or redundancy)
         numeric = self.data.select_dtypes(include="number")
         if target not in numeric.columns:
             raise ValueError(f"Target '{target}' is not numeric")
@@ -214,7 +211,7 @@ class CleaningPreprocessor(Preprocessor):
 FNAME = 'velocita_tyre_compounds.xlsx'
 MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing']
 
-p_blends = CleaningPreprocessor(FNAME, sheet_name='blends')
+p_blends = CleaningPreprocessor(FNAME, sheet_name='blends') # Blend sheet
 p_blends.clean(
     target='Tg_measured_C',
     markers=MISSING_MARKERS,
@@ -235,7 +232,7 @@ p_blends.clean(
 leaks, redundant = p_blends.suspicious_columns(target='Tg_measured_C')
 print("Blends shape:", p_blends.data.shape, "| leaks:", leaks, "| redundant:", redundant)
 
-p_tests = CleaningPreprocessor(FNAME, sheet_name='track_tests')
+p_tests = CleaningPreprocessor(FNAME, sheet_name='track_tests') # Track Tests sheet
 p_tests.clean(
     target='race_usable',
     markers=MISSING_MARKERS,
@@ -254,7 +251,7 @@ p_tests.clean(
 leaks, redundant = p_tests.suspicious_columns(target='race_usable')
 print("Track tests shape:", p_tests.data.shape, "| leaks:", leaks, "| redundant:", redundant)
 
-p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates')
+p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates') # Race Usable sheet
 p_cand.clean(
     markers=MISSING_MARKERS,
     numeric=[
