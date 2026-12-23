@@ -72,49 +72,24 @@ class CleaningPreprocessor(Preprocessor):
         s = s.str.replace(',', '.', regex=False)
         return pd.to_numeric(s, errors='coerce')
 
-    def convert_angstrom_to_pm(self, column: str, threshold: float = 50.0):
-        """Convert atomic radii mistakenly stored in Angstroms (< threshold) to pm."""
-        if column in self.data.columns:
-            mask = self.data[column] < threshold
-            count = mask.sum()
-            if count > 0:
-                self.data.loc[mask, column] = self.data.loc[mask, column] * 100.0
-                print(f"{column}: converted {count} value(s) from Angstroms to pm")
-        return self.data
-
-    def repair_from_elements(self, elements_df: pd.DataFrame):
-        """Fill missing solvent/solute element properties from the reference sheet."""
-        el_map = elements_df.set_index('element')
-
-        lookups = {
-            'r_solvent_pm': ('solvent', 'radius_pm'),
-            'chi_solvent': ('solvent', 'electronegativity'),
-            'valence_solvent': ('solvent', 'valence'),
-            'G_solvent_GPa': ('solvent', 'shear_modulus_GPa'),
-            'Tm_solvent_K': ('solvent', 'melting_point_K'),
-            'density_solvent_g_cm3': ('solvent', 'density_g_cm3'),
-            'r_solute_pm': ('solute', 'radius_pm'),
-            'chi_solute': ('solute', 'electronegativity'),
-            'valence_solute': ('solute', 'valence'),
-        }
-
-        for col, (key_col, ref_col) in lookups.items():
-            if col in self.data.columns and key_col in self.data.columns:
-                n_missing = self.data[col].isna().sum()
-                if n_missing > 0:
-                    repaired = self.data[key_col].map(el_map[ref_col])
-                    self.data[col] = self.data[col].fillna(repaired)
-                    n_after = self.data[col].isna().sum()
-                    print(f"{col}: repaired {n_missing - n_after} missing value(s) from elements sheet")
+    def convert_kelvin_to_celsius(self, columns_thresholds: dict):
+        """Convert values above a threshold from Kelvin to Celsius."""
+        for col, threshold in columns_thresholds.items():
+            if col in self.data.columns:
+                mask = self.data[col] > threshold
+                count = mask.sum()
+                if count > 0:
+                    self.data.loc[mask, col] = self.data.loc[mask, col] - 273.15
+                    print(f"{col}: converted {count} Kelvin value(s) (> {threshold}) to Celsius")
         return self.data
 
     def clean_duplicates(self, subset: str = None):
-        self.data = self.data.drop_duplicates()
+        self.data = self.data.drop_duplicates()  # remove exact duplicates first
         if subset is not None and subset in self.data.columns:
             near = self.data[self.data.duplicated(subset=subset, keep=False)].sort_values(subset)
             if not near.empty:
                 print(f"Found {len(near)} near-duplicate rows sharing '{subset}':")
-                print(near[[subset, 'solvent', 'solute', 'solute_at_pct', 'solid_solution', 'strength_increase_MPa']])
+                print(near)
         return self.data
 
     def clean_categories(self, column: str, mapping: dict):
@@ -149,6 +124,7 @@ class CleaningPreprocessor(Preprocessor):
         return self.data
 
     def average_duplicates(self, id_column: str):
+        """Collapse rows sharing id_column by averaging numeric columns."""
         if id_column is not None and id_column in self.data.columns:
             num_cols = self.data.select_dtypes(include="number").columns.tolist()
             other_cols = [c for c in self.data.columns if c not in num_cols and c != id_column]
@@ -159,15 +135,15 @@ class CleaningPreprocessor(Preprocessor):
             print(f"{id_column}: averaged duplicates ({before} -> {len(self.data)} rows)")
         return self.data
 
-    def impute_missing(self, columns: list = None, strategy: str = 'median'):
-        target_cols = columns if columns is not None else self.data.select_dtypes(include="number").columns
-        for col in target_cols:
-            if col in self.data.columns:
-                n_missing = self.data[col].isna().sum()
-                if n_missing > 0:
-                    fill_val = self.data[col].median() if strategy == 'median' else self.data[col].mean()
-                    self.data[col] = self.data[col].fillna(fill_val)
-                    print(f"{col}: imputed {n_missing} missing value(s) with {strategy} ({fill_val:.4f})")
+    def impute_missing(self, strategy: str = 'median'):
+        """Impute remaining NaNs in numeric columns using 'median' or 'mean'."""
+        num_cols = self.data.select_dtypes(include="number").columns
+        for col in num_cols:
+            n_missing = self.data[col].isna().sum()
+            if n_missing > 0:
+                fill_val = self.data[col].median() if strategy == 'median' else self.data[col].mean()
+                self.data[col] = self.data[col].fillna(fill_val)
+                print(f"{col}: imputed {n_missing} missing value(s) with {strategy} ({fill_val:.4f})")
         return self.data
 
     def clean(
@@ -180,10 +156,8 @@ class CleaningPreprocessor(Preprocessor):
         id_column: str = None,
         units: list = None,
         drop_cols: list = None,
-        elements_df: pd.DataFrame = None,
-        angstrom_col: str = None,
+        kelvin_thresholds: dict = None,
         average_dups: bool = False,
-        impute_cols: list = None,
         impute_strategy: str = None,
     ):
         self.clean_missing(markers)
@@ -195,11 +169,8 @@ class CleaningPreprocessor(Preprocessor):
 
         self.clean_numeric(numeric, units=units)
 
-        if angstrom_col is not None:
-            self.convert_angstrom_to_pm(angstrom_col)
-
-        if elements_df is not None:
-            self.repair_from_elements(elements_df)
+        if kelvin_thresholds:
+            self.convert_kelvin_to_celsius(kelvin_thresholds)
 
         self.clean_duplicates(subset=id_column)
 
@@ -218,7 +189,7 @@ class CleaningPreprocessor(Preprocessor):
             self.average_duplicates(id_column)
 
         if impute_strategy is not None:
-            self.impute_missing(columns=impute_cols, strategy=impute_strategy)
+            self.impute_missing(strategy=impute_strategy)
 
         return self.data
 
@@ -239,60 +210,62 @@ class CleaningPreprocessor(Preprocessor):
         ]
         return leaks, redundant
 
-FNAME = 'velodrome_alloys.xlsx'
+
+FNAME = 'velocita_tyre_compounds.xlsx'
 MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing']
 
-STRUCTURE_MAP = {
-    'fcc': 'FCC', 'bcc': 'BCC', 'hcp': 'HCP',
-    'dia': 'DIA', 'tet': 'TET', 'cub': 'CUB',
-}
-SOLID_SOLUTION_MAP = {
-    'yes': 1, 'y': 1, '1': 1, 'single phase': 1, 'true': 1,
-    'no': 0, 'n': 0, '0': 0, 'two-phase': 0, 'false': 0,
-}
-
-NUMERIC_COLS = [
-    'solute_at_pct', 'r_solvent_pm', 'chi_solvent', 'valence_solvent',
-    'r_solute_pm', 'chi_solute', 'valence_solute', 'G_solvent_GPa',
-    'Tm_solvent_K', 'density_solvent_g_cm3', 'anneal_T_C',
-    'strength_increase_MPa', 'qc_strength_check_MPa', 'r_solute_A',
-]
-
-# Load reference sheet
-elements_df = pd.read_excel(FNAME, sheet_name='elements')
-
-p_samples = CleaningPreprocessor(FNAME, sheet_name='samples')
-p_samples.clean(
-    target='solid_solution',
+p_blends = CleaningPreprocessor(FNAME, sheet_name='blends')
+p_blends.clean(
+    target='Tg_measured_C',
     markers=MISSING_MARKERS,
-    numeric=NUMERIC_COLS,
-    angstrom_col='r_solute_pm',
-    elements_df=elements_df,
-    categories_map={
-        'solid_solution': SOLID_SOLUTION_MAP,
-        'structure_solvent': STRUCTURE_MAP,
-        'structure_solute': STRUCTURE_MAP,
+    numeric=[
+        'w_SBR23', 'w_SBR40', 'w_BR', 'w_NR', 'w_resin', 'w_oil',
+        'filler_phr', 'cure_time_min', 'mixer_temp_C', 'Tg_measured_C',
+    ],
+    kelvin_thresholds={'Tg_measured_C': 100},
+    ranges={
+        'w_SBR23': (0, 1), 'w_SBR40': (0, 1), 'w_BR': (0, 1),
+        'w_NR': (0, 1), 'w_resin': (0, 1), 'w_oil': (0, 1),
     },
-    ranges={'solute_at_pct': (0, 100)},
-    id_column='sample_id',
-    drop_cols=['qc_strength_check_MPa', 'r_solute_A', 'furnace_id', 'supplier', 'date_tested', 'anneal_T_C'],
+    id_column='blend_id',
+    drop_cols=['dsc_onset_C', 'mixer_temp_F', 'operator', 'date_mixed'],
     average_dups=True,
-    impute_cols=['solute_at_pct'],  # leave strength_increase_MPa alone (only applies to solid solutions!)
     impute_strategy='median',
 )
-leaks, redundant = p_samples.suspicious_columns(target='solid_solution')
-print("Samples leaks:", leaks, "| redundant:", redundant)
+leaks, redundant = p_blends.suspicious_columns(target='Tg_measured_C')
+print("Blends shape:", p_blends.data.shape, "| leaks:", leaks, "| redundant:", redundant)
+
+p_tests = CleaningPreprocessor(FNAME, sheet_name='track_tests')
+p_tests.clean(
+    target='race_usable',
+    markers=MISSING_MARKERS,
+    numeric=['T_tread_C', 'lap_delta_s'],
+    kelvin_thresholds={'T_tread_C': 200},
+    categories_map={
+        'race_usable': {
+            'yes': 1, 'y': 1, '1': 1, 'true': 1, 'usable': 1,
+            'no': 0, 'n': 0, '0': 0, 'false': 0, 'not usable': 0,
+        },
+    },
+    ranges={'T_tread_C': (20, 200)},
+    id_column=None,
+    drop_cols=['lap_delta_s'],
+)
+leaks, redundant = p_tests.suspicious_columns(target='race_usable')
+print("Track tests shape:", p_tests.data.shape, "| leaks:", leaks, "| redundant:", redundant)
 
 p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates')
 p_cand.clean(
     markers=MISSING_MARKERS,
-    numeric=[c for c in NUMERIC_COLS if c in pd.read_excel(FNAME, sheet_name='candidates', nrows=0).columns],
-    angstrom_col='r_solute_pm',
-    elements_df=elements_df,
-    categories_map={
-        'structure_solvent': STRUCTURE_MAP,
-        'structure_solute': STRUCTURE_MAP,
+    numeric=[
+        'w_SBR23', 'w_SBR40', 'w_BR', 'w_NR', 'w_resin', 'w_oil',
+        'filler_phr', 'cure_time_min', 'mixer_temp_C', 'T_tread_C',
+    ],
+    ranges={
+        'w_SBR23': (0, 1), 'w_SBR40': (0, 1), 'w_BR': (0, 1),
+        'w_NR': (0, 1), 'w_resin': (0, 1), 'w_oil': (0, 1),
+        'T_tread_C': (20, 200),
     },
-    ranges={'solute_at_pct': (0, 100)},
-    id_column='candidate_id',
+    id_column='blend_id',
 )
+print("Candidates shape:", p_cand.data.shape)

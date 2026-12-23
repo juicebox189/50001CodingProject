@@ -261,7 +261,6 @@ NUMERIC_COLS = [
 # Load reference sheet
 elements_df = pd.read_excel(FNAME, sheet_name='elements')
 
-# 1. Samples (Part 1: classification on solid_solution; Part 2: filter to solid_solution == 1 for strength_increase_MPa)
 p_samples = CleaningPreprocessor(FNAME, sheet_name='samples')
 p_samples.clean(
     target='solid_solution',
@@ -278,13 +277,12 @@ p_samples.clean(
     id_column='sample_id',
     drop_cols=['qc_strength_check_MPa', 'r_solute_A', 'furnace_id', 'supplier', 'date_tested', 'anneal_T_C'],
     average_dups=True,
-    impute_cols=['solute_at_pct'],  # leave strength_increase_MPa alone (only applies to solid solutions!)
+    impute_cols=['solute_at_pct'], 
     impute_strategy='median',
 )
 leaks, redundant = p_samples.suspicious_columns(target='solid_solution')
 print("Samples leaks:", leaks, "| redundant:", redundant)
 
-# 2. Candidates (Part 3: no target column)
 p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates')
 p_cand.clean(
     markers=MISSING_MARKERS,
