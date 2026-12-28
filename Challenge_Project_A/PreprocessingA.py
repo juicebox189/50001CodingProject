@@ -2,7 +2,6 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 
-
 class Preprocessor:
     def __init__(self, fname: str, **kwargs):
         self.raw = pd.read_excel(fname, **kwargs)
@@ -79,16 +78,16 @@ class CleaningPreprocessor(Preprocessor):
                 count = mask.sum()
                 if count > 0:
                     self.data.loc[mask, col] = self.data.loc[mask, col] - 273.15
-                    print(f"{col}: converted {count} Kelvin value(s) (> {threshold}) to Celsius")
+                    #print(f"{col}: converted {count} Kelvin value(s) (> {threshold}) to Celsius")
         return self.data
 
     def clean_duplicates(self, subset: str = None): # Remove duplicate rows
         self.data = self.data.drop_duplicates()
         if subset is not None and subset in self.data.columns:
             near = self.data[self.data.duplicated(subset=subset, keep=False)].sort_values(subset)
-            if not near.empty:
-                print(f"Found {len(near)} near-duplicate rows sharing '{subset}':")
-                print(near)
+            #if not near.empty:
+                #print(f"Found {len(near)} near-duplicate rows sharing '{subset}':")
+                #print(near)
         return self.data
 
     def clean_categories(self, column: str, mapping: dict): # Normalize and map categorical values to a standard format
@@ -112,8 +111,8 @@ class CleaningPreprocessor(Preprocessor):
             original.astype(object).fillna("__MISSING__")
             != self.data[column].astype(object).fillna("__MISSING__")
         ).sum()
-        print(f"{column}: mapped and normalized {changed} value(s)")
-        print(f"unique {column} values:", sorted(self.data[column].dropna().unique()))
+        #print(f"{column}: mapped and normalized {changed} value(s)")
+        #print(f"unique {column} values:", sorted(self.data[column].dropna().unique()))
         return self.data
 
     def clean_impossible(self, column: str, low: float, high: float): # Remove impossible values in a column
@@ -130,7 +129,7 @@ class CleaningPreprocessor(Preprocessor):
             agg.update({c: 'first' for c in other_cols})
             before = len(self.data)
             self.data = self.data.groupby(id_column, as_index=False).agg(agg)
-            print(f"{id_column}: averaged duplicates ({before} -> {len(self.data)} rows)")
+            #print(f"{id_column}: averaged duplicates ({before} -> {len(self.data)} rows)")
         return self.data
 
     def impute_missing(self, strategy: str = 'median'): # Impute missing values in specified columns using the median
@@ -140,7 +139,19 @@ class CleaningPreprocessor(Preprocessor):
             if n_missing > 0:
                 fill_val = self.data[col].median() if strategy == 'median' else self.data[col].mean()
                 self.data[col] = self.data[col].fillna(fill_val)
-                print(f"{col}: imputed {n_missing} missing value(s) with {strategy} ({fill_val:.4f})")
+                #print(f"{col}: imputed {n_missing} missing value(s) with {strategy} ({fill_val:.4f})")
+        return self.data
+
+    def clean_mass_sum(self, columns: list, target_sum: float = 1.0, tol: float = 0.01): # Get rid of lines with illogical mass sums
+        existing = [c for c in columns if c in self.data.columns]
+        if not existing:
+            return self.data
+
+        row_sum = self.data[existing].sum(axis=1, skipna=False)
+        valid = (row_sum - target_sum).abs() <= tol
+        removed = (~valid).sum()
+        self.data = self.data.loc[valid].copy()
+        #print(f"mass sum ({target_sum} ± {tol}): removed {removed} row(s), {len(self.data)} remaining")
         return self.data
 
     def clean(
@@ -156,6 +167,8 @@ class CleaningPreprocessor(Preprocessor):
         kelvin_thresholds: dict = None,
         average_dups: bool = False,
         impute_strategy: str = None,
+        mass_cols: list = None,
+        mass_tol: float = 0.01
     ):
         self.clean_missing(markers)
 
@@ -174,6 +187,9 @@ class CleaningPreprocessor(Preprocessor):
         if ranges:
             for col, (low, high) in ranges.items():
                 self.clean_impossible(column=col, low=low, high=high)
+
+        if mass_cols:
+            self.clean_mass_sum(mass_cols, tol=mass_tol)
 
         if drop_cols:
             existing = [c for c in drop_cols if c in self.data.columns]
@@ -209,7 +225,9 @@ class CleaningPreprocessor(Preprocessor):
 
 
 FNAME = 'velocita_tyre_compounds.xlsx'
-MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing']
+MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing',
+                   -999, -999.0, '-999', '-999.0', 999, 999.0, '999', '999.0']
+W_COLS = ['w_SBR23', 'w_SBR40', 'w_BR', 'w_NR', 'w_resin', 'w_oil']
 
 p_blends = CleaningPreprocessor(FNAME, sheet_name='blends') # Blend sheet
 p_blends.clean(
@@ -228,9 +246,11 @@ p_blends.clean(
     drop_cols=['dsc_onset_C', 'mixer_temp_F', 'operator', 'date_mixed'],
     average_dups=True,
     impute_strategy='median',
+    mass_cols=W_COLS,
+    mass_tol=0.01
 )
 leaks, redundant = p_blends.suspicious_columns(target='Tg_measured_C')
-print("Blends shape:", p_blends.data.shape, "| leaks:", leaks, "| redundant:", redundant)
+#print("Blends shape:", p_blends.data.shape, "| leaks:", leaks, "| redundant:", redundant)
 
 p_tests = CleaningPreprocessor(FNAME, sheet_name='track_tests') # Track Tests sheet
 p_tests.clean(
@@ -249,9 +269,9 @@ p_tests.clean(
     drop_cols=['lap_delta_s'],
 )
 leaks, redundant = p_tests.suspicious_columns(target='race_usable')
-print("Track tests shape:", p_tests.data.shape, "| leaks:", leaks, "| redundant:", redundant)
+#print("Track tests shape:", p_tests.data.shape, "| leaks:", leaks, "| redundant:", redundant)
 
-p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates') # Race Usable sheet
+p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates') # Canditates sheet
 p_cand.clean(
     markers=MISSING_MARKERS,
     numeric=[
@@ -265,4 +285,6 @@ p_cand.clean(
     },
     id_column='blend_id',
 )
-print("Candidates shape:", p_cand.data.shape)
+#print("Candidates shape:", p_cand.data.shape)
+
+#p_blends.data.to_csv('cleanedblends.csv')

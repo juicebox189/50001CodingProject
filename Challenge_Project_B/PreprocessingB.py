@@ -236,7 +236,8 @@ class CleaningPreprocessor(Preprocessor):
         return leaks, redundant
 
 FNAME = 'velodrome_alloys.xlsx'
-MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing']
+MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing',
+                   -999, -999.0, '-999', '999.0', 999, 999.0, '999', '999.0']
 
 STRUCTURE_MAP = {
     'fcc': 'FCC', 'bcc': 'BCC', 'hcp': 'HCP',
@@ -291,3 +292,7 @@ p_cand.clean(
     ranges={'solute_at_pct': (0, 100)},
     id_column='candidate_id',
 )
+
+p_cand.data.to_csv('cleanedcandidates.csv')
+p_samples.data.to_csv('samplescandidates.csv')
+elements_df.to_csv('reference.csv')
