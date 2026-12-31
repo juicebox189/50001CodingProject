@@ -2,6 +2,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 
+# Preprocessing
 
 class Preprocessor:
     def __init__(self, fname: str, **kwargs):
@@ -129,7 +130,7 @@ class CleaningPreprocessor(Preprocessor):
             agg = {c: 'mean' for c in num_cols}
             agg.update({c: 'first' for c in other_cols})
             before = len(self.data)
-            self.data = self.data.groupby(id_column, as_index=False).agg(agg)
+            self.data = self.data.groupby(id_column, as_index=False).agg(agg) #.agg: Aggregate using one or more operations over the specified axis.
             print(f"{id_column}: averaged duplicates ({before} -> {len(self.data)} rows)")
         return self.data
 
@@ -216,7 +217,21 @@ p_blends.clean(
     target='Tg_measured_C',
     markers=MISSING_MARKERS,
     numeric=[
-        'w_SBR23', 'w_SBR40', 'w_BR', 'w_NR', 'w_resin', 'w_oil',
+        'w_SBR23', 'w_SBR40', 'w_BR', 'w_NR', 'w_resin', 'w_oil'
+    ],
+    ranges={
+        'w_SBR23': (0, 1), 'w_SBR40': (0, 1), 'w_BR': (0, 1),
+        'w_NR': (0, 1), 'w_resin': (0, 1), 'w_oil': (0, 1),
+    },
+    id_column='blend_id',
+    drop_cols=['dsc_onset_C', 'mixer_temp_F', 'operator', 'date_mixed'],
+    average_dups=True,
+    impute_strategy=None, # changed from 'median' to None; 'median' used in Pipeline
+)
+p_blends.clean(
+    target='Tg_measured_C',
+    markers=MISSING_MARKERS,
+    numeric=[
         'filler_phr', 'cure_time_min', 'mixer_temp_C', 'Tg_measured_C',
     ],
     kelvin_thresholds={'Tg_measured_C': 100},
@@ -227,7 +242,7 @@ p_blends.clean(
     id_column='blend_id',
     drop_cols=['dsc_onset_C', 'mixer_temp_F', 'operator', 'date_mixed'],
     average_dups=True,
-    impute_strategy='median',
+    impute_strategy='median', # median used for non-wt% columns
 )
 leaks, redundant = p_blends.suspicious_columns(target='Tg_measured_C')
 print("Blends shape:", p_blends.data.shape, "| leaks:", leaks, "| redundant:", redundant)
@@ -267,15 +282,17 @@ p_cand.clean(
 )
 print("Candidates shape:", p_cand.data.shape)
 
-# Checking sums of weight % across each row
+
+# dropping rows that give a overall weight% that is not 1
 
 w_cols = ['w_SBR23', 'w_SBR40', 'w_BR', 'w_NR', 'w_resin', 'w_oil']
+extra_cols = ['filler_phr', 'cure_time_min', 'mixer_temp_C']
 
 def check_row_sums(df, cols=w_cols, tol=1e-2): 
     s = df[cols].sum(axis=1) 
     err = (s - 1.0).abs() 
     bad = df.loc[err > tol, cols].assign(w_sum=s[err > tol], abs_err=err[err > tol]) 
-
+   
     print(
         f"rows={len(df)} | min={s.min():.4f} | median={s.median():.4f} | "
         f"max={s.max():.4f} | off by >{tol}: {len(bad)}"
@@ -287,124 +304,135 @@ s_blends, bad_blends = check_row_sums(p_blends.data)
 print('candidates:')
 s_cand, bad_cand = check_row_sums(p_cand.data)
 
-print(bad_blends)
-
-# to check blend_id
-bad_ids = p_blends.data.loc[bad_blends.index, 'blend_id']
-print(bad_blends.assign(blend_id=bad_ids)[['blend_id', 'w_sum', 'abs_err']])
-
-# Inspect the raw sheet rows for those blend_ids before cleaning/averaging
-raw_blends = pd.read_excel(FNAME, sheet_name='blends')
-print(raw_blends[raw_blends['blend_id'].isin(bad_ids)].sort_values('blend_id'))
-
-# make a copy removing the 5 rows
 blends_clean = p_blends.data.drop(index=bad_blends.index).copy()
 
-# Quick check: confirm the 5 rows are gone and remaining row sums are clean
-print("Before:", len(p_blends.data), "\nAfter:", len(blends_clean))
-s_after, bad_after = check_row_sums(blends_clean)
+# Set X and y
 
+X = blends_clean[w_cols + extra_cols] #2D
+y = blends_clean['Tg_measured_C'] #1D
 
+# Checking if any remaining NaN values
 
-import numpy as np
-import pandas as pd
-from sklearn.base import clone
+print("X NaNs:", X.isna().sum().to_dict())
+print("y NaNs:", y.isna().sum())
+print("Any bad IDs left:", set(X.index).intersection({21, 70, 81, 184, 325}))
+
+# Regression Modelling 
+
+from sklearn.model_selection import train_test_split
+
+n_rows = len(blends_clean)
+
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=0)
+
+# Comparing 3 models: linear (ridge), non-linear & dummy baseline
+
 from sklearn.compose import ColumnTransformer
-from sklearn.dummy import DummyRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LinearRegression, Ridge
-from sklearn.model_selection import GridSearchCV, KFold, cross_validate
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, cross_validate
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LinearRegression
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import GridSearchCV
 
-
-def compare_composition_models(df_X, y, w_cols, extra_cols=None, cv=None, random_state=0):
-    extra_cols = list(extra_cols) if extra_cols else []
-    if cv is None:
-        cv = KFold(n_splits=5, shuffle=True, random_state=random_state)
-
-    num_prep = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler()),
-    ])
-
-    def make_pipe(cols, estimator):
-        ct = ColumnTransformer([("num", clone(num_prep), cols)], remainder="drop")
-        return Pipeline([("prep", ct), ("model", estimator)])
-
-    candidates = {
-        "dummy_mean": (make_pipe(w_cols + extra_cols, DummyRegressor(strategy="mean")), None),
-        "ols_all_w": (make_pipe(w_cols + extra_cols, LinearRegression()), None),
-        "ridge_all_w": (
-            make_pipe(w_cols + extra_cols, Ridge()),
-            {"model__alpha": np.logspace(-3, 3, 25)},
-        ),
-    }
-
-    for drop_col in w_cols:
-        kept_w = [c for c in w_cols if c != drop_col]
-        cols = kept_w + extra_cols
-        candidates[f"ols_drop_{drop_col}"] = (make_pipe(cols, LinearRegression()), None)
-        candidates[f"ridge_drop_{drop_col}"] = (
-            make_pipe(cols, Ridge()),
-            {"model__alpha": np.logspace(-3, 3, 25)},
-        )
-
-    scoring = {
-        "rmse": "neg_root_mean_squared_error",
-        "mae": "neg_mean_absolute_error",
-        "r2": "r2",
-    }
-
-    rows = []
-    for name, (pipe, param_grid) in candidates.items():
-        if param_grid is None:
-            scores = cross_validate(pipe, df_X, y, cv=cv, scoring=scoring)
-            best_alpha = np.nan
-        else:
-            inner_cv = KFold(n_splits=5, shuffle=True, random_state=random_state)
-            search = GridSearchCV(
-                pipe,
-                param_grid=param_grid,
-                cv=inner_cv,
-                scoring="neg_root_mean_squared_error",
-            )
-            scores = cross_validate(search, df_X, y, cv=cv, scoring=scoring)
-            search.fit(df_X, y)
-            best_alpha = search.best_params_["model__alpha"]
-
-        rmse = -scores["test_rmse"]
-        mae = -scores["test_mae"]
-        r2 = scores["test_r2"]
-        rows.append({
-            "setup": name,
-            "best_alpha": best_alpha,
-            "rmse_mean": rmse.mean(),
-            "rmse_std": rmse.std(),
-            "mae_mean": mae.mean(),
-            "r2_mean": r2.mean(),
-        })
-
-    return pd.DataFrame(rows).sort_values("rmse_mean").reset_index(drop=True)
-
-# sum to one model comparison
-
-# shuffle data & cut into 5 equal parts
-
-from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.model_selection import KFold
-
-w_cols = ['w_SBR23', 'w_SBR40', 'w_BR', 'w_NR', 'w_resin', 'w_oil']
-extra_cols = ['filler_phr', 'cure_time_min', 'mixer_temp_C']
-
-cv_tg = KFold(n_splits=5, shuffle=True, random_state=0)
-
-results_tg = compare_composition_models(
-    df_X=blends_clean,
-    y=blends_clean['Tg_measured_C'],
-    w_cols=w_cols,
-    extra_cols=extra_cols,
-    cv=cv_tg,
-    random_state=0,
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_squared_error,
+    root_mean_squared_error,
+    r2_score,
+    mean_absolute_percentage_error,
+    max_error,
+    median_absolute_error
 )
-print(results_tg.to_string(index=False))
+
+models = {
+    'lin_reg_ridge': Ridge().fit(X_train, y_train),
+    'rf': RandomForestRegressor(random_state=2) #double check this 
+}
+
+# For ridge, tune for best alpha
+
+from sklearn.pipeline import make_pipeline
+from sklearn.linear_model import RidgeCV
+
+cv = KFold(n_splits=5, shuffle=True, random_state=1)
+
+ridge_m = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-4, 4, 9), cv=cv))
+ridge_m.fit(X_train, y_train)
+ridge = ridge_m[-1]
+
+print('Ridge Best alpha:', ridge.alpha_)
+print(f'Ridge Test R^2: {models['lin_reg_ridge'].score(X_test, y_test):.3f}')
+
+# For RandomForest, tune for best max_depth and n_estimators (maybe also min_samples_leaf, min_samples_split, max_features)
+
+from sklearn.model_selection import RandomizedSearchCV
+
+rf_param = {
+    'n_estimators' : np.arange(50, 300, 50),
+    'max_depth' : [None, 10, 20, 30],
+    'min_samples_leaf' : [2, 5, 10],
+    'min_samples_split' : [2, 5, 10] 
+}
+
+random_search = RandomizedSearchCV(
+    estimator=models['rf'],
+    param_distributions=rf_param,
+    n_iter=50,  
+    scoring='neg_root_mean_squared_error',
+    cv=5,  
+    verbose=1,
+    random_state=2,
+    n_jobs=-1 ,
+    error_score='raise' 
+)
+
+random_search.fit(X_train, y_train)
+
+print("Best Random Forest Parameters:", random_search.best_params_)
+fitted_rf_model = random_search.best_estimator_
+
+# Models after hyperparameter tuning
+
+plot_models = {
+    'ridge_tuned': ridge_m,
+    'rf_tuned': fitted_rf_model
+}
+
+# Metrics: one in units of y, one unitless
+print('Accuracy report:')
+for name, model in models.items():
+    r2 = cross_val_score(model, X_train, y_train, cv=cv, scoring='r2')
+    rmse = -cross_val_score(model, X_train, y_train, cv=cv, scoring='neg_root_mean_squared_error')
+    print(f'{name:18s}  R2 = {r2.mean():.3f} +/- {r2.std():.3f}   RMSE = {rmse.mean():5.1f} +/- {rmse.std():4.1f} °C')
+    # not true yet: (5-fold CV on the {n_rows}-row dataset, scaler and model in one pipeline, hyperparameters chosen by grid search inside the training folds) 
+
+
+# Report Parity Plot and Residual Plot for each regression model
+
+fig, axes = plt.subplots(2, 2, figsize=(11, 8))
+for j, (name, model) in enumerate(plot_models.items()):
+    y_pred = model.predict(X_test)
+    residuals = y_test - y_pred
+
+    low = min(y_test.min(), y_pred.min())
+    high = max(y_test.max(), y_pred.max()) * 1.05
+    lims = [low, high]
+
+    # parity plot
+    ax = axes[0, j]
+    ax.plot(y_test, y_pred, 'o', ms=5, alpha=0.7)
+    ax.plot(lims, lims, 'k--', label='perfect prediction')
+    ax.set_xlabel('true temperature [°C]'); ax.set_ylabel('predicted temperature [°C]')
+    ax.set_title(f'{name}: parity plot, RMSE = {root_mean_squared_error(y_test, y_pred):.0f} °C')
+    ax.legend()
+
+    # residual plot
+    ax = axes[1, j]
+    ax.plot(y_pred, residuals, 'o', ms=5, alpha=0.7)
+    ax.axhline(0, color='k', lw=1)
+    ax.set_xlabel('predicted temperature [°C]'); ax.set_ylabel('residual [°C]')
+    ax.set_title(f'{name}: residual plot')
+fig.tight_layout()
