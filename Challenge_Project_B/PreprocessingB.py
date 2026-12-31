@@ -8,35 +8,6 @@ class Preprocessor:
         self.raw = pd.read_excel(fname, **kwargs)
         self.data = self.raw.copy()
 
-    def encode(self, kind: str, column: str):
-        if kind not in ('label', 'onehot'):
-            raise ValueError(f"Invalid encoder type: {kind}. Must be 'label' or 'onehot'.")
-
-        if kind == 'label': # Holds a key for each unique category and maps it to an integer
-            categories = self.data[column].dropna().unique()
-            cat_map = {cat: i for i, cat in enumerate(categories)}
-            new = self.data[column].map(cat_map).to_frame()
-
-        elif kind == 'onehot': # Creates a new column for each unique category, with 1 if the row is in that category and 0 otherwise
-            categories = self.data[column].dropna().unique()
-            new = pd.DataFrame(index=self.data.index)
-            for cat in categories:
-                new[cat] = (self.data[column] == cat).astype(int)
-
-        return new
-
-    def scale(self, kind: str):
-        if kind not in ('strd', 'minmax'):
-            raise ValueError(f"Invalid scaler type: {kind}. Must be 'strd' or 'minmax'.")
-
-        num = self.data.select_dtypes(include="number")
-        if kind == 'strd': # Z-score scaling
-            std = num.std().replace(0, np.nan)
-            return (num - num.mean()) / std
-        else: # Min-Max scaling
-            denom = (num.max() - num.min()).replace(0, np.nan) 
-            return (num - num.min()) / denom
-
     def plot(self, x: str, y: str, c: str = 'b'):
         fig, ax = plt.subplots()
         ax.plot(self.data[x], self.data[y], f'{c}x', label='data')
@@ -78,6 +49,14 @@ class CleaningPreprocessor(Preprocessor):
             count = mask.sum()
             if count > 0:
                 self.data.loc[mask, column] = self.data.loc[mask, column] * 100.0
+        return self.data
+
+    def convert_decimal_to_percent(self, column: str): # Convert decimal atm pct to percentage
+        if column in self.data.columns:
+            mask = self.data[column].apply(lambda x: len(str(x).split('.')[1]) > 2 if '.' in str(x) else False)
+            count = mask.sum()
+            if count > 0:
+                self.data.loc[mask, column] *= 100.0
         return self.data
 
     def repair_from_elements(self, elements_df: pd.DataFrame): # Convert element properties from reference sheet to fill missing values in the main dataset
@@ -155,17 +134,6 @@ class CleaningPreprocessor(Preprocessor):
             self.data = self.data.groupby(id_column, as_index=False).agg(agg)
         return self.data
 
-    def impute_missing(self, columns: list = None, strategy: str = 'median'): # Impute missing values in specified columns using the median
-        target_cols = columns if columns is not None else self.data.select_dtypes(include="number").columns
-        for col in target_cols:
-            if col in self.data.columns:
-                n_missing = self.data[col].isna().sum()
-                if n_missing > 0:
-                    fill_val = self.data[col].median() if strategy == 'median' else self.data[col].mean()
-                    self.data[col] = self.data[col].fillna(fill_val)
-                    print(f"{col}: imputed {n_missing} missing value(s) with {strategy} ({fill_val:.4f})")
-        return self.data
-
     def clean(
         self,
         markers: list,
@@ -178,9 +146,8 @@ class CleaningPreprocessor(Preprocessor):
         drop_cols: list = None,
         elements_df: pd.DataFrame = None,
         angstrom_col: str = None,
+        atm_pct_col: str = None,
         average_dups: bool = False,
-        impute_cols: list = None,
-        impute_strategy: str = None,
     ):
         self.clean_missing(markers)
 
@@ -193,6 +160,9 @@ class CleaningPreprocessor(Preprocessor):
 
         if angstrom_col is not None:
             self.convert_angstrom_to_pm(angstrom_col)
+
+        if atm_pct_col is not None:
+            self.convert_decimal_to_percent(atm_pct_col)
 
         if elements_df is not None:
             self.repair_from_elements(elements_df)
@@ -212,9 +182,6 @@ class CleaningPreprocessor(Preprocessor):
 
         if average_dups and id_column is not None:
             self.average_duplicates(id_column)
-
-        if impute_strategy is not None:
-            self.impute_missing(columns=impute_cols, strategy=impute_strategy)
 
         return self.data
 
@@ -263,6 +230,7 @@ p_samples.clean(
     markers=MISSING_MARKERS,
     numeric=NUMERIC_COLS,
     angstrom_col='r_solute_pm',
+    atm_pct_col='solute_at_pct',
     elements_df=elements_df,
     categories_map={
         'solid_solution': SOLID_SOLUTION_MAP,
@@ -273,8 +241,6 @@ p_samples.clean(
     id_column='sample_id',
     drop_cols=['qc_strength_check_MPa', 'r_solute_A', 'furnace_id', 'supplier', 'date_tested', 'anneal_T_C'],
     average_dups=True,
-    impute_cols=['solute_at_pct'], 
-    impute_strategy='median',
 )
 leaks, redundant = p_samples.suspicious_columns(target='solid_solution')
 print("Samples leaks:", leaks, "| redundant:", redundant)

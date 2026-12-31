@@ -1,10 +1,11 @@
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import matplotlib
-matplotlib.use('QtAgg')
+#matplotlib.use('QtAgg')
 import matplotlib.pyplot as plt
+from PreprocessingB import CleaningPreprocessor
 
-import sklearn
 #Preprocessing
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
@@ -21,219 +22,21 @@ from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn import svm
 from sklearn.svm import SVR
 from sklearn.dummy import DummyRegressor, DummyClassifier
+from sklearn.calibration import CalibratedClassifierCV
 
 #Cross-validation and hyper-parameter tuning
 from sklearn.model_selection import GridSearchCV, KFold, StratifiedKFold, cross_val_score
-from sklearn.metrics import (f1_score, r2_score, mean_absolute_error, mean_squared_error,
+from sklearn.metrics import (r2_score, mean_absolute_error, mean_squared_error,
                              classification_report, confusion_matrix,
                              roc_curve, auc, precision_recall_curve,average_precision_score)
 
+BASE_DIR = Path(__file__).resolve().parent
+OUT_DIR = BASE_DIR / 'modellingplots'
+OUT_DIR.mkdir(exist_ok=True)
 
-class Preprocessor:
-    def __init__(self, fname: str, **kwargs):
-        self.raw = pd.read_excel(fname, **kwargs)
-        self.data = self.raw.copy()
-
-    
-    def plot(self, x: str, y: str, c: str = 'b'):
-        fig, ax = plt.subplots()
-        ax.plot(self.data[x], self.data[y], f'{c}x', label='data')
-        ax.set_xlabel(x)
-        ax.set_ylabel(y)
-        ax.legend()
-        return fig, ax
-
-    def distance(self, index_1: int, index_2: int) -> float:
-        num = self.data.select_dtypes(include="number")
-        return float(np.sqrt(np.sum((num.iloc[index_1] - num.iloc[index_2]) ** 2)))
-
-
-class Cleaning(Preprocessor):
-    def __init__(self, fname: str, **kwargs):
-        super().__init__(fname, **kwargs)
-
-    def clean_missing(self, markers: list): # Values matching with associated markers will be replaced with NaN
-        self.data = self.data.replace(markers, np.nan)
-        return self.data
-
-    def clean_numeric(self, columns: list, units: list = None): # Convert columns to numeric, replacing non-numeric values with NaN
-        for col in columns:
-            if col in self.data.columns:
-                self.data[col] = self._convert_to_number(self.data[col], units=units)
-        return self.data
-
-    def _convert_to_number(self, column, units: list = None): # Standardizing numeric values
-        s = column.astype(str).str.strip() # Convert to string and remove leading/trailing whitespace
-        s = s.str.replace('~', '', regex=False)
-        for unit in (units or []):
-            s = s.str.replace(unit, '', regex=False) # Remove specified units
-        s = s.str.replace(',', '.', regex=False)
-        return pd.to_numeric(s, errors='coerce') # Convert to numeric, coercing errors to NaN
-
-    def convert_angstrom_to_pm(self, column: str, threshold: float = 50.0): # Convert Angstroms to picometers by comparing to threshold value
-        if column in self.data.columns:
-            mask = self.data[column] < threshold
-            count = mask.sum()
-            if count > 0:
-                self.data.loc[mask, column] = self.data.loc[mask, column] * 100.0
-        return self.data
-
-    def convert_decimal_to_percent(self, column: str): # Convert decimal atm pct to percentage
-        if column in self.data.columns:
-            mask = self.data[column].apply(lambda x: len(str(x).split('.')[1]) > 2 if '.' in str(x) else False)
-            count = mask.sum()
-            if count > 0:
-                self.data.loc[mask, column] *= 100.0
-        return self.data
-
-    def repair_from_elements(self, elements_df: pd.DataFrame): # Convert element properties from reference sheet to fill missing values in the main dataset
-        el_map = elements_df.set_index('element')
-
-        lookups = {
-            'r_solvent_pm': ('solvent', 'radius_pm'),
-            'chi_solvent': ('solvent', 'electronegativity'),
-            'valence_solvent': ('solvent', 'valence'),
-            'G_solvent_GPa': ('solvent', 'shear_modulus_GPa'),
-            'Tm_solvent_K': ('solvent', 'melting_point_K'),
-            'density_solvent_g_cm3': ('solvent', 'density_g_cm3'),
-            'r_solute_pm': ('solute', 'radius_pm'),
-            'chi_solute': ('solute', 'electronegativity'),
-            'valence_solute': ('solute', 'valence'),
-        }
-
-        for col, (key_col, ref_col) in lookups.items(): # Repair missing values in the main dataset by mapping from the reference sheet based on element properties
-            if col in self.data.columns and key_col in self.data.columns:
-                n_missing = self.data[col].isna().sum()
-                if n_missing > 0:
-                    repaired = self.data[key_col].map(el_map[ref_col])
-                    self.data[col] = self.data[col].fillna(repaired)
-                    n_after = self.data[col].isna().sum()
-                    print(f"{col}: repaired {n_missing - n_after} missing value(s) from elements sheet")
-        return self.data
-
-    def clean_duplicates(self, subset: str = None): # Remove duplicate rows
-        self.data = self.data.drop_duplicates()
-        if subset is not None and subset in self.data.columns:
-            near = self.data[self.data.duplicated(subset=subset, keep=False)].sort_values(subset)
-            if not near.empty:
-                print(f"Found {len(near)} near-duplicate rows sharing '{subset}':")
-                print(near[[subset, 'solvent', 'solute', 'solute_at_pct', 'solid_solution', 'strength_increase_MPa']])
-        return self.data
-
-    def clean_categories(self, column: str, mapping: dict): # Normalize and map categorical values to a standard format
-        mapping = mapping.get(column, mapping) if column in mapping else mapping
-        mapping = {str(k).strip().lower(): v for k, v in mapping.items()}
-
-        original = self.data[column].copy()
-        normalised = (
-            original.astype("string")
-            .str.strip()
-            .str.lower()
-            .str.replace(r"\s+", " ", regex=True)
-        )
-        self.data[column] = normalised.map(mapping)
-
-        unmapped = sorted(set(normalised.dropna()) - set(mapping.keys()))
-        if unmapped:
-            raise ValueError(f"Unmapped values in {column}: {unmapped}")
-
-        changed = (
-            original.astype(object).fillna("__MISSING__")
-            != self.data[column].astype(object).fillna("__MISSING__")
-        ).sum()
-        print(f"{column}: mapped and normalized {changed} value(s)")
-        print(f"unique {column} values:", sorted(self.data[column].dropna().unique()))
-        return self.data
- 
-    def clean_impossible(self, column: str, low: float, high: float): # Remove impossible values in a column
-        if column in self.data.columns:
-            self.data.loc[self.data[column] < low, column] = np.nan
-            self.data.loc[self.data[column] > high, column] = np.nan
-        return self.data
-
-    def average_duplicates(self, id_column: str): # Average duplicate rows based on a specified column
-        if id_column is not None and id_column in self.data.columns:
-            num_cols = self.data.select_dtypes(include="number").columns.tolist()
-            other_cols = [c for c in self.data.columns if c not in num_cols and c != id_column]
-            agg = {c: 'mean' for c in num_cols}
-            agg.update({c: 'first' for c in other_cols})
-            before = len(self.data)
-            self.data = self.data.groupby(id_column, as_index=False).agg(agg)
-        return self.data
-
-
-    def clean(
-        self,
-        markers: list,
-        numeric: list,
-        ranges: dict = None,
-        categories_map: dict = None,
-        target: str = None,
-        id_column: str = None,
-        units: list = None,
-        drop_cols: list = None,
-        elements_df: pd.DataFrame = None,
-        angstrom_col: str = None,
-        atm_pct_col: str = None,
-        average_dups: bool = False,
-
-    ):
-        self.clean_missing(markers)
-
-        if categories_map:
-            for col, mapping in categories_map.items():
-                if col in self.data.columns:
-                    self.clean_categories(column=col, mapping=mapping)
-
-        self.clean_numeric(numeric, units=units)
-
-        if angstrom_col is not None:
-            self.convert_angstrom_to_pm(angstrom_col)
-
-        if atm_pct_col is not None:
-            self.convert_decimal_to_percent(atm_pct_col)
-        
-
-        if elements_df is not None:
-            self.repair_from_elements(elements_df)
-
-        self.clean_duplicates(subset=id_column)
-
-        if ranges:
-            for col, (low, high) in ranges.items():
-                self.clean_impossible(column=col, low=low, high=high)
-
-        if drop_cols:
-            existing = [c for c in drop_cols if c in self.data.columns]
-            self.data = self.data.drop(columns=existing)
-
-        if target is not None:
-            self.data = self.data.dropna(subset=[target])
-
-        if average_dups and id_column is not None:
-            self.average_duplicates(id_column)
-
-        return self.data
-
-    def suspicious_columns(self, target: str, threshold: float = 0.98): # Identify columns that are highly correlated with the target or each other (indicates data leakage or redundancy)
-        numeric = self.data.select_dtypes(include="number")
-        if target not in numeric.columns:
-            raise ValueError(f"Target '{target}' is not numeric")
-
-        correlation = numeric.corr()
-        input_columns = [col for col in numeric.columns if col != target]
-
-        leaks = [col for col in input_columns if abs(correlation.loc[col, target]) > threshold]
-        redundant = [
-            (col_1, col_2)
-            for i, col_1 in enumerate(input_columns)
-            for col_2 in input_columns[i + 1:]
-            if abs(correlation.loc[col_1, col_2]) > threshold
-        ]
-        return leaks, redundant
-
-FNAME = 'Challenge_Project_B/velodrome_alloys.xlsx'
-MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing']
+FNAME = 'velodrome_alloys.xlsx'
+MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing',
+                   -999, -999.0, '-999', '-999.0', 999, 999.0, '999', '999.0']
 
 STRUCTURE_MAP = {
     'fcc': 'FCC', 'bcc': 'BCC', 'hcp': 'HCP',
@@ -253,7 +56,7 @@ NUMERIC_COLS = [
 
 elements_df = pd.read_excel(FNAME, sheet_name='elements') # Reference sheet
 
-p_samples = Cleaning(FNAME, sheet_name='samples') # Samples sheet
+p_samples = CleaningPreprocessor(FNAME, sheet_name='samples') # Samples sheet
 p_samples.clean(
     target='solid_solution',
     markers=MISSING_MARKERS,
@@ -270,13 +73,11 @@ p_samples.clean(
     id_column='sample_id',
     drop_cols=['qc_strength_check_MPa', 'r_solute_A', 'furnace_id', 'supplier', 'date_tested', 'anneal_T_C'],
     average_dups=True,
-    # impute_cols=['solute_at_pct'], 
-    # impute_strategy='median',
 )
 leaks, redundant = p_samples.suspicious_columns(target='solid_solution')
 print("Samples leaks:", leaks, "| redundant:", redundant)
 
-p_cand = Cleaning(FNAME, sheet_name='candidates') # Candidates sheet
+p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates') # Candidates sheet
 p_cand.clean(
     markers=MISSING_MARKERS,
     numeric=[c for c in NUMERIC_COLS if c in pd.read_excel(FNAME, sheet_name='candidates', nrows=0).columns],
@@ -289,12 +90,13 @@ p_cand.clean(
     ranges={'solute_at_pct': (0, 100)},
     id_column='candidate_id',
 )
+
 CLASSIFICATION_MODELS = {
     'dummy_classifier': {
-    'model': DummyClassifier(
-        strategy='stratified',
-        random_state=42),
-    'parameters': {}},
+        'model': DummyClassifier(
+            strategy='stratified',
+            random_state=42),
+        'parameters': {}},
 
     'logistic_regression': {
         'model': LogisticRegression(
@@ -302,7 +104,7 @@ CLASSIFICATION_MODELS = {
             class_weight='balanced',
             random_state=42),
         'parameters': {
-            'classifier__C': [0.01, 0.1, 1, 10, 100]}},
+            'classifier__alpha': [0.01, 0.1, 1, 10, 100]}},
 
     'random_forest': {
         'model': RandomForestClassifier(
@@ -314,16 +116,21 @@ CLASSIFICATION_MODELS = {
             'classifier__max_features': ['sqrt', 'log2', 0.5, 1.0]}},
 
     'svc': {
-        'model': svm.SVC(
-            kernel='rbf',
-            gamma='scale',
-            class_weight='balanced',
-            random_state=42),
-        'parameters': {'classifier__C': [0.01, 0.1, 1, 10, 100, 1000]}},
+        'model': CalibratedClassifierCV(
+            estimator=svm.SVC(
+                kernel='rbf',
+                gamma='scale',
+                class_weight='balanced',
+            ),
+            ensemble=False,
+        ),
+        'parameters': {
+            'classifier__estimator__C': [0.01, 0.1, 1, 10, 100, 1000]}},
 
     'kNN': {
         'model': KNeighborsClassifier(),
-        'parameters': {'classifier__n_neighbors': [3, 5, 7, 9]}}}
+        'parameters': {
+            'classifier__n_neighbors': [3, 5, 7, 9]}}}
 
 REGRESSION_MODELS = {
     'dummy_regressor': {
@@ -476,41 +283,59 @@ class Modelling:
         y_scores = (model.predict_proba(self.X_test)[:, 1] if hasattr(model, 'predict_proba') else model.decision_function(self.X_test))
         fpr, tpr, thresholds = roc_curve(self.y_test, y_scores)
         roc_auc = auc(fpr, tpr)
-        fig, ax = plt.subplots(figsize=(5, 4.5))
+        fig, ax = plt.subplots(figsize=(5, 5))
         ax.plot(fpr, tpr, label=f'(AUC = {roc_auc:.3f})')
         ax.plot([0, 1], [0, 1],linestyle='--',label='Random classifier')
         ax.set_xlabel('False Positive Rate')
         ax.set_ylabel('True Positive Rate')
         ax.set_title('ROC Curve')
-        plt.show(block=False)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(OUT_DIR / 'roc_curve', dpi=150)
+        plt.close(fig)
         precision, recall, thresholds = precision_recall_curve(self.y_test, y_scores)
         ap = average_precision_score(self.y_test, y_scores)
         fig, ax = plt.subplots(figsize=(5, 4.5))
         ax.plot(recall, precision,label=f'(AP = {ap:.3f})')
-        ax.plot([0, 1], [1, 0],linestyle='--',label='Random classifier')
+        ax.axhline(self.y_test.mean(), linestyle='--', label='Random classifier')
+        #ax.plot([0, 1], [1, 0],linestyle='--',label='Random classifier')
         ax.set_xlabel('Recall')
         ax.set_ylabel('Precision')
         ax.set_title('Precision-Recall Curve')
-        plt.show(block=False)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(OUT_DIR / 'precision-recall_curve', dpi=150)
+        plt.close(fig)
         return
 
     def regression_plots(self, model: Pipeline):
         y_pred = model.predict(self.X_test)
         fig, ax = plt.subplots(figsize=(5, 4.5))
         ax.scatter(self.y_test, y_pred)
+        lo = min(self.y_test.min(), y_pred.min()) # Added padding
+        hi = max(self.y_test.max(), y_pred.max())
+        pad = 0.05 * (hi - lo)
+        lims = [lo - pad, hi + pad]
         ax.set_xlabel("Actual increase")
         ax.set_ylabel("Predicted increase")
-        ax.plot([self.y_test.min(), self.y_test.max()], [self.y_test.min(), self.y_test.max()], 'k--')
+        ax.set_xlim(lims)
+        ax.set_ylim(lims)
+        ax.plot(lims, lims, 'k--', label = 'Perfect Prediction')
         ax.set_title('Parity Plot')
-        plt.show(block=False)
+        fig.tight_layout()
+        fig.savefig(OUT_DIR / 'parity_plot', dpi=150)
+        plt.close(fig)
         residuals = self.y_test - y_pred
         fig, ax = plt.subplots(figsize=(5, 4.5))
         ax.scatter(y_pred, residuals)
         ax.set_xlabel("Predicted Values")
         ax.set_ylabel("Residuals")
-        ax.axhline(y=0, color='black', linestyle='--', linewidth=1.5)
+        ax.axhline(y=0, color='black', linestyle='--', linewidth=1.5, label='Zero residual')
         ax.set_title('Residual Plot')
-        plt.show(block=False)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(OUT_DIR / 'residual_plot', dpi=150)
+        plt.close(fig)
         return
 
 
@@ -588,8 +413,8 @@ def engineer_features(data):
     dataset['r_diff'] = (abs(dataset['r_solute_pm'] - dataset['r_solvent_pm'])/ dataset['r_solvent_pm']) 
     dataset['chi_diff'] = (abs(dataset['chi_solute'] - dataset['chi_solvent']))
     dataset['valence_diff'] = (abs(dataset['valence_solute'] - dataset['valence_solvent']))
-    dataset['structure_match'] = (dataset['structure_solute'] == dataset['structure_solvent']).astype(int)
-
+    both = dataset['structure_solute'].notna() & dataset['structure_solvent'].notna()
+    dataset['structure_match'] = np.where(both, (dataset['structure_solute'] == dataset['structure_solvent']).astype(float), np.nan) # Missing structures are becoming 0
     dataset['size_misfit'] = (dataset['r_diff'] ** 1.5)
     dataset['sqrt_concentration'] = np.sqrt(dataset['solute_at_pct']/100)
     dataset['physical_strengthening'] = (dataset['G_solvent_GPa']* dataset['size_misfit']* dataset['sqrt_concentration'])
@@ -631,3 +456,5 @@ recommendations = predicted_strength_increases[['candidate_id', 'solvent', 'solu
 predicted_classifications.head(3)
 predicted_strength_increases
 recommendations
+
+#print(features) <-- Joyce used for testing shi
