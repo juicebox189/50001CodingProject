@@ -455,27 +455,20 @@ class Modelling:
 
     def compare_model_types(self):
 
-        results = {}
-
         for model_name in MODELLING_CONFIG[self.purpose]['models']:
-            model = self.create_model(model_name)
-            mean_score, std_score = self.nested_cv(model, model_name)
-            results[model_name] = {
-                'mean': mean_score,
-                'std': std_score}
+            if model_name not in self.results:
+                model = self.create_model(model_name)
+                mean_score, std_score = self.nested_cv(model, model_name)
+                self.results[model_name] = {
+                    'mean': mean_score,
+                    'std': std_score}
 
-        print(f"All CV model {MODELLING_CONFIG[self.purpose]['scoring']} scores:")
-        for name, scores in results.items():
+        print(f"\nAll CV {MODELLING_CONFIG[self.purpose]['scoring']} scores:")
+        for name, scores in self.results.items():
             print(f"{name}: {scores['mean']:.3f} ± {scores['std']:.3f}")
 
-        best_model_type = max(results,key=lambda name: results[name]['mean'])
-        print(f"\nRecommended model: {best_model_type}")
-
-        self.results = (pd.DataFrame(results).T
-                .set_axis(['Mean', 'Std Dev'], axis=1)
-                .rename_axis('Model')
-                .sort_values('Mean', ascending=False)
-                .round(3))
+        best_model_type = max(self.results,key=lambda name: self.results[name]['mean'])
+        print(f"\nRecommended model type: {best_model_type}")
         self.best_model_type = best_model_type
         return 
 
@@ -523,9 +516,17 @@ class Modelling:
 
     def evaluate_model_type(self, model_type: str = None):
         if model_type is None and self.best_model_type is None:
-            raise ValueError("No model speficied or stored. Choose a model or run compare_models() first.")
+            raise ValueError("No model speficied or stored. Choose a model or run compare_model_types() first.")
         elif model_type is None and self.best_model_type is not None:
             model_type = self.best_model_type
+
+        if model_type not in self.results:
+            model = self.create_model(model_type)
+            mean_score, std_score = self.nested_cv(model, model_type)
+            self.results[model_type] = {
+                'mean': mean_score,
+                'std': std_score}
+        scores = self.results[model_type]
 
         model = self.create_model(model_type)
         optimised_model, optimised_parameters = self.tune_model(model, model_type)
@@ -539,17 +540,22 @@ class Modelling:
                 'Feature': feature_names,
                 'Coefficient': optimised_model.best_estimator_[-1].coef_.flatten()})
             intercept = optimised_model.best_estimator_[-1].intercept_
+        elif hasattr(optimised_model.best_estimator_[-1], 'feature_importances_'):
+            coefficients = pd.DataFrame({
+                'Feature': feature_names,
+                'Importance': optimised_model.best_estimator_[-1].feature_importances_})
 
-        print(f'Model type evaluated: {model_type}')
+        print(f'\nModel type evaluated: {model_type}')
         print(f"Selected parameters: {optimised_parameters}")
-        print(f"Chosen coefficients: {coefficients}")   
-        print(f"Intercept: {intercept}")    
-        print(f"Mean score: {optimised_model.best_score_:.3f}")
+        if coefficients is not None:
+            print(f"Chosen coefficients: {coefficients}")
+        if intercept is not None:
+            print(f"Intercept: {intercept}")    
+        print(f"Best tuned CV score: {optimised_model.best_score_:.3f}")
+        print(f"Nested CV score: {scores['mean']:.3f} ± {scores['std']:.3f}")
 
         y_pred = optimised_model.predict(self.X_test)
         if self.purpose == 'classification':
-            test_f1 = f1_score(self.y_test, y_pred, zero_division=0)
-            print(f"\nTest F1 : {test_f1:.3f}")
             print("\nClassification report:")
             print(classification_report(self.y_test, y_pred, zero_division=0))
             print("Confusion matrix:")
@@ -567,7 +573,7 @@ class Modelling:
 
     def predict(self, X: pd.DataFrame, model_type: str = None):
         if model_type is None and self.best_model is None:
-                raise ValueError("No fitted model available.")
+                raise ValueError("No fitted model available. Specify which model type to use or run evaluate_model() first")
         elif model_type is None and self.best_model is not None:
             model = self.best_model
         else:
