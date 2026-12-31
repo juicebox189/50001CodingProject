@@ -213,6 +213,7 @@ FNAME = 'velocita_tyre_compounds.xlsx'
 MISSING_MARKERS = ['', ' ', 'N/A', 'NA', 'n/a', 'na', 'null', 'None', '-', '?', '--', 'missing']
 
 p_blends = CleaningPreprocessor(FNAME, sheet_name='blends') # Blend sheet
+# changes made: p_blends clean split into 2 (so that wt% impute strategy is None and non-wt% impute strat is 'median')
 p_blends.clean(
     target='Tg_measured_C',
     markers=MISSING_MARKERS,
@@ -403,7 +404,7 @@ plot_models = {
 
 # Metrics: one in units of y, one unitless
 print('Accuracy report:')
-for name, model in models.items():
+for name, model in plot_models.items():
     r2 = cross_val_score(model, X_train, y_train, cv=cv, scoring='r2')
     rmse = -cross_val_score(model, X_train, y_train, cv=cv, scoring='neg_root_mean_squared_error')
     print(f'{name:18s}  R2 = {r2.mean():.3f} +/- {r2.std():.3f}   RMSE = {rmse.mean():5.1f} +/- {rmse.std():4.1f} °C')
