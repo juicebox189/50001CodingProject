@@ -1,6 +1,9 @@
 import pandas as pd
 import numpy as np
+import matplotlib
+matplotlib.use('QtAgg')
 import matplotlib.pyplot as plt
+import sklearn
 
 
 class Preprocessor:
@@ -50,6 +53,14 @@ class Cleaning(Preprocessor):
             count = mask.sum()
             if count > 0:
                 self.data.loc[mask, column] = self.data.loc[mask, column] * 100.0
+        return self.data
+
+    def convert_decimal_to_percent(self, column: str): # Convert decimal atm pct to percentage
+        if column in self.data.columns:
+            mask = self.data[column].apply(lambda x: len(str(x).split('.')[1]) > 2 if '.' in str(x) else False)
+            count = mask.sum()
+            if count > 0:
+                self.data.loc[mask, column] *= 100.0
         return self.data
 
     def repair_from_elements(self, elements_df: pd.DataFrame): # Convert element properties from reference sheet to fill missing values in the main dataset
@@ -140,6 +151,7 @@ class Cleaning(Preprocessor):
         drop_cols: list = None,
         elements_df: pd.DataFrame = None,
         angstrom_col: str = None,
+        atm_pct_col: str = None,
         average_dups: bool = False,
 
     ):
@@ -154,6 +166,10 @@ class Cleaning(Preprocessor):
 
         if angstrom_col is not None:
             self.convert_angstrom_to_pm(angstrom_col)
+
+        if atm_pct_col is not None:
+            self.convert_decimal_to_percent(atm_pct_col)
+        
 
         if elements_df is not None:
             self.repair_from_elements(elements_df)
@@ -220,6 +236,7 @@ p_samples.clean(
     markers=MISSING_MARKERS,
     numeric=NUMERIC_COLS,
     angstrom_col='r_solute_pm',
+    atm_pct_col='solute_at_pct',
     elements_df=elements_df,
     categories_map={
         'solid_solution': SOLID_SOLUTION_MAP,
@@ -236,19 +253,19 @@ p_samples.clean(
 leaks, redundant = p_samples.suspicious_columns(target='solid_solution')
 print("Samples leaks:", leaks, "| redundant:", redundant)
 
-# p_cand = CleaningPreprocessor(FNAME, sheet_name='candidates') # Candidates sheet
-# p_cand.clean(
-#     markers=MISSING_MARKERS,
-#     numeric=[c for c in NUMERIC_COLS if c in pd.read_excel(FNAME, sheet_name='candidates', nrows=0).columns],
-#     angstrom_col='r_solute_pm',
-#     elements_df=elements_df,
-#     categories_map={
-#         'structure_solvent': STRUCTURE_MAP,
-#         'structure_solute': STRUCTURE_MAP,
-#     },
-#     ranges={'solute_at_pct': (0, 100)},
-#     id_column='candidate_id',
-# )
+p_cand = Cleaning(FNAME, sheet_name='candidates') # Candidates sheet
+p_cand.clean(
+    markers=MISSING_MARKERS,
+    numeric=[c for c in NUMERIC_COLS if c in pd.read_excel(FNAME, sheet_name='candidates', nrows=0).columns],
+    angstrom_col='r_solute_pm',
+    elements_df=elements_df,
+    categories_map={
+        'structure_solvent': STRUCTURE_MAP,
+        'structure_solute': STRUCTURE_MAP,
+    },
+    ranges={'solute_at_pct': (0, 100)},
+    id_column='candidate_id',
+)
 
 #Preprocessing
 from sklearn.impute import SimpleImputer
@@ -271,17 +288,7 @@ from sklearn.dummy import DummyRegressor, DummyClassifier
 from sklearn.model_selection import GridSearchCV, KFold, StratifiedKFold, cross_val_score
 from sklearn.metrics import f1_score, r2_score, mean_absolute_error, mean_squared_error
 from sklearn.metrics import classification_report, confusion_matrix
-
-#Adding engineered features
-
-features = p_samples.data.copy()
-features.info()
-features['r_diff'] = (abs(features['r_solute_pm'] - features['r_solvent_pm'])/ features['r_solvent_pm']) 
-features['chi_diff'] = (abs(features['chi_solute'] - features['chi_solvent']))
-features['valence_diff'] = (abs(features['valence_solute'] - features['valence_solvent']))
-features['structure_match'] = (features['structure_solute'] == features['structure_solvent']).astype(int)
-
-FEATURES = features
+from sklearn.metrics import roc_curve, auc, precision_recall_curve,average_precision_score 
 
 CLASSIFICATION_MODELS = {
     'dummy_classifier': {
@@ -391,118 +398,219 @@ MODELLING_CONFIG = {
     }
 }
 
-def create_preprocessor(X):
+class Modelling:
+    def __init__(self, dataset: pd.DataFrame, target: str, inputs: list, purpose: str):
+        if purpose not in ('classification', 'regression'):
+            raise ValueError("Purpose must be either classification or regression")
+        self.target = target
+        self.inputs = inputs
+        self.purpose = purpose
+        self.dataset = dataset.dropna(subset=[target]).copy()
+        self.x = self.dataset[inputs]
+        self.y = self.dataset[target].values.ravel()
 
-    numerical_features = X.select_dtypes(
-        include=['number']
-    ).columns.tolist()
+        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(
+            self.x,
+            self.y,
+            test_size=0.2,
+            random_state=42,
+            stratify = self.y if MODELLING_CONFIG[purpose]['stratify'] else None)
+        
+        self.results = {}
+        self.best_model = None
+        self.best_model_type = None
 
-    categorical_features = X.select_dtypes(
-        include=['object', 'category', 'string']
-    ).columns.tolist()
+    def create_preprocessor(self):
 
-    numerical_pipeline = Pipeline([
-        ('imputer', SimpleImputer(strategy='median')),
-        ('scaler', StandardScaler())])
+        numerical_features = self.X_train.select_dtypes(
+            include=['number']
+        ).columns.tolist()
 
-    categorical_pipeline = Pipeline([
-        ('imputer', SimpleImputer(strategy='most_frequent')),
-        ('encoder', OneHotEncoder(handle_unknown='ignore'))])
+        categorical_features = self.X_train.select_dtypes(
+            include=['object', 'category', 'string']
+        ).columns.tolist()
 
-    return ColumnTransformer([
-        ('numerical', numerical_pipeline, numerical_features),
-        ('categorical', categorical_pipeline, categorical_features)])
+        numerical_pipeline = Pipeline([
+            ('imputer', SimpleImputer(strategy='median')),
+            ('scaler', StandardScaler())])
+
+        categorical_pipeline = Pipeline([
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('encoder', OneHotEncoder(handle_unknown='ignore'))])
+
+        return ColumnTransformer([
+            ('numerical', numerical_pipeline, numerical_features),
+            ('categorical', categorical_pipeline, categorical_features)])
+
+    def create_model(self, model_name: str):
+        return Pipeline([
+        ('preprocessor', self.create_preprocessor()),
+        (MODELLING_CONFIG[self.purpose]['pipeline_step'], MODELLING_CONFIG[self.purpose]['models'][model_name]['model'])])
+    
+    def tune_model(self, model: Pipeline, model_name: str):
+        optimal = GridSearchCV(estimator=model, param_grid=MODELLING_CONFIG[self.purpose]['models'][model_name]['parameters'], scoring=MODELLING_CONFIG[self.purpose]['scoring'], cv=MODELLING_CONFIG[self.purpose]['inner_cv'], n_jobs=-1, refit=True)
+        optimal.fit(self.X_train, self.y_train)
+        return optimal, optimal.best_params_
+
+    def nested_cv(self, model, model_name):
+        inner_cv = GridSearchCV(estimator=model, param_grid=MODELLING_CONFIG[self.purpose]['models'][model_name]['parameters'], scoring=MODELLING_CONFIG[self.purpose]['scoring'], cv=MODELLING_CONFIG[self.purpose]['inner_cv'], n_jobs=1, refit=True)
+        outer_cv = cross_val_score(inner_cv, self.X_train, self.y_train, scoring=MODELLING_CONFIG[self.purpose]['scoring'], cv=MODELLING_CONFIG[self.purpose]['outer_cv'],n_jobs=-1)
+        return outer_cv.mean(), outer_cv.std()
+
+    def compare_model_types(self):
+
+        results = {}
+
+        for model_name in MODELLING_CONFIG[self.purpose]['models']:
+            model = self.create_model(model_name)
+            mean_score, std_score = self.nested_cv(model, model_name)
+            results[model_name] = {
+                'mean': mean_score,
+                'std': std_score}
+
+        print("All model scores:")
+        for name, scores in results.items():
+            print(f"{name}: {scores['mean']:.3f} ± {scores['std']:.3f}")
+
+        best_model_type = max(results,key=lambda name: results[name]['mean'])
+        print(f"\nRecommended model: {best_model_type}")
+
+        self.results = (pd.DataFrame(results).T
+                .set_axis(['Mean', 'Std Dev'], axis=1)
+                .rename_axis('Model')
+                .sort_values('Mean', ascending=False)
+                .round(3))
+        self.best_model_type = best_model_type
+        return 
+
+    def classification_plots(self, model: Pipeline):
+        y_scores = (model.predict_proba(self.X_test)[:, 1] if hasattr(model, 'predict_proba') else model.decision_function(self.X_test))
+        fpr, tpr, thresholds = roc_curve(self.y_test, y_scores)
+        roc_auc = auc(fpr, tpr)
+        fig, ax = plt.subplots(figsize=(5, 4.5))
+        ax.plot(fpr, tpr, label=f'(AUC = {roc_auc:.3f})')
+        ax.plot([0, 1], [0, 1],linestyle='--',label='Random classifier')
+        ax.set_xlabel('False Positive Rate')
+        ax.set_ylabel('True Positive Rate')
+        ax.set_title('ROC Curve')
+        plt.show(block=False)
+        precision, recall, thresholds = precision_recall_curve(self.y_test, y_scores)
+        ap = average_precision_score(self.y_test, y_scores)
+        fig, ax = plt.subplots(figsize=(5, 4.5))
+        ax.plot(recall, precision,label=f'(AP = {ap:.3f})')
+        ax.plot([0, 1], [1, 0],linestyle='--',label='Random classifier')
+        ax.set_xlabel('Recall')
+        ax.set_ylabel('Precision')
+        ax.set_title('Precision-Recall Curve')
+        plt.show(block=False)
+        return
+
+    def regression_plots(self, model: Pipeline):
+        y_pred = model.predict(self.X_test)
+        fig, ax = plt.subplots(figsize=(5, 4.5))
+        ax.scatter(self.y_test, y_pred)
+        ax.set_xlabel("Actual increase")
+        ax.set_ylabel("Predicted increase")
+        ax.plot([self.y_test.min(), self.y_test.max()], [self.y_test.min(), self.y_test.max()], 'k--')
+        plt.show(block=False)
+        residuals = self.y_test - y_pred
+        fig, ax = plt.subplots(figsize=(5, 4.5))
+        ax.scatter(y_pred, residuals)
+        ax.set_xlabel("Predicted Values")
+        ax.set_ylabel("Residuals")
+        ax.axhline(y=0, color='black', linestyle='--', linewidth=1.5)
+        plt.show(block=False)
+        return
 
 
-def create_model(X_train, model_name, purpose):
-    return Pipeline([
-    ('preprocessor', create_preprocessor(X_train)),
-    (MODELLING_CONFIG[purpose]['pipeline_step'], MODELLING_CONFIG[purpose]['models'][model_name]['model'])])
+    def evaluate_model_type(self, model_type: str = None):
+        if model_type is None and self.best_model_type is None:
+            raise ValueError("No model speficied or stored. Choose a model or run compare_models() first.")
+        elif model_type is None and self.best_model_type is not None:
+            model_type = self.best_model_type
+        model = self.create_model(model_type)
+        optimised_model, optimised_parameters = self.tune_model(model, model_type)
+        self.best_model = optimised_model
+        print(f'Model type evaluated: {model_type}')
+        print(f"Selected parameters: {optimised_parameters}")
+        print(f"Mean score: {optimised_model.best_score_:.3f}")   
 
+        y_pred = optimised_model.predict(self.X_test)
+        if self.purpose == 'classification':
+            test_f1 = f1_score(self.y_test, y_pred, zero_division=0)
+            print(f"\nTest F1 : {test_f1:.3f}")
+            print("\nClassification report:")
+            print(classification_report(self.y_test, y_pred, zero_division=0))
+            print("Confusion matrix:")
+            print(confusion_matrix(self.y_test, y_pred))
+            self.classification_plots(optimised_model)
+        elif self.purpose == 'regression':
+            mae = mean_absolute_error(self.y_test, y_pred)
+            rmse = np.sqrt(mean_squared_error(self.y_test, y_pred))
+            r2 = r2_score(self.y_test, y_pred)
+            print(f'Test MAE: {mae:.3f}')
+            print(f'Test RMSE: {rmse:.3f}')
+            print(f'Test R²: {r2:.3f}')
+            self.regression_plots(optimised_model)
+        return
 
-def tune_model(model, X_train, y_train, model_name, purpose):
-    optimal = GridSearchCV(estimator=model, param_grid=MODELLING_CONFIG[purpose]['models'][model_name]['parameters'], scoring=MODELLING_CONFIG[purpose]['scoring'], cv=MODELLING_CONFIG[purpose]['inner_cv'], n_jobs=-1, refit=True)
-    optimal.fit(X_train, y_train)
-    return optimal , optimal.best_params_
+    def predict(self, X: pd.DataFrame, model_type: str = None):
 
-def nested_cv(model, X_train, y_train, model_name, purpose):
-    inner_cv = GridSearchCV(estimator=model, param_grid=MODELLING_CONFIG[purpose]['models'][model_name]['parameters'], scoring=MODELLING_CONFIG[purpose]['scoring'], cv=MODELLING_CONFIG[purpose]['inner_cv'], n_jobs=-1, refit=True)
-    outer_cv = cross_val_score(inner_cv, X_train, y_train, scoring=MODELLING_CONFIG[purpose]['scoring'], cv=MODELLING_CONFIG[purpose]['outer_cv'],n_jobs=-1)
-    return outer_cv.mean(), outer_cv.std()
+        if model_type is None:
+            if self.best_model is None:
+                raise ValueError("No fitted model available.")
+            model = self.best_model
 
-def best_model(dataset, target, inputs, purpose):
+        else:
+            model = self.create_model(model_type)
+            model, parameters = self.tune_model(model, model_type)
 
-    dataset = dataset.dropna(subset=[target]).copy()
-    x = dataset[inputs]
-    y = dataset[target].values.ravel()
+        return model.predict(X)
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        x,
-        y,
-        test_size=0.2,
-        random_state=2,
-        stratify = y if MODELLING_CONFIG[purpose]['stratify'] else None)  
+#Adding engineered features
 
-    results = {}
+def engineer_features(data):
+    dataset = data.copy()
+    dataset['r_diff'] = (abs(dataset['r_solute_pm'] - dataset['r_solvent_pm'])/ dataset['r_solvent_pm']) 
+    dataset['chi_diff'] = (abs(dataset['chi_solute'] - dataset['chi_solvent']))
+    dataset['valence_diff'] = (abs(dataset['valence_solute'] - dataset['valence_solvent']))
+    dataset['structure_match'] = (dataset['structure_solute'] == dataset['structure_solvent']).astype(int)
 
-    for model_name in MODELLING_CONFIG[purpose]['models']:
-        model = create_model(X_train, model_name, purpose)
-        mean_score, std_score = nested_cv(model, X_train, y_train, model_name, purpose)
-        results[model_name] = {
-            'mean': mean_score,
-            'std': std_score}
+    dataset['size_misfit'] = (dataset['r_diff'] ** 1.5)
+    dataset['sqrt_concentration'] = np.sqrt(dataset['solute_at_pct']/100)
+    dataset['physical_strengthening'] = (dataset['G_solvent_GPa']* dataset['size_misfit']* dataset['sqrt_concentration'])
+    return dataset
 
-    print("All model scores:")
-    for name, scores in results.items():
-        print(f"{name}: {scores['mean']:.3f} ± {scores['std']:.3f}")
+ORIGINAL_FEATURES = ['r_solvent_pm', 'chi_solvent', 'valence_solvent', 'structure_solvent', 
+                     'r_solute_pm', 'chi_solute', 'valence_solute', 'structure_solute', 
+                     'solute_at_pct', 'G_solvent_GPa', 'Tm_solvent_K', 'density_solvent_g_cm3',]
+CLASSIFICATION_FEATURES = ['r_diff', 'chi_diff', 'valence_diff', 'structure_match', 'solute_at_pct']
+CLASSIFICATION_FEATURES_EXT = ['r_diff', 'chi_diff', 'valence_diff', 'structure_match', 'solute_at_pct',
+                               'r_solvent_pm', 'chi_solvent', 'valence_solvent', 'structure_solvent', 
+                               'r_solute_pm', 'chi_solute', 'valence_solute', 'structure_solute', ]
+REGRESSION_FEATURES = ['r_diff', 'G_solvent_GPa', 'solute_at_pct']
+REGRESSION_FEATURES_NONL = ['size_misfit', 'G_solvent_GPa', 'sqrt_concentration']
+REGRESSION_FEATURES_ = ['physical_strengthening']
 
-    best_model_type = max(results,key=lambda name: results[name]['mean'])
-    best_model = create_model(X_train, best_model_type, purpose)
-    optimal_model, optimal_parameters = tune_model(best_model, X_train, y_train, best_model_type, purpose)
+features = engineer_features(p_samples.data)
+CLASSIFICATION = features
+REGRESSION = features[features['solid_solution'] == 1].copy() 
 
-    print(f"\nSelected model: {best_model_type}")
-    print(f"Selected parameters: {optimal_parameters}")  
+Classifier = Modelling(CLASSIFICATION, 'solid_solution', CLASSIFICATION_FEATURES, 'classification')
+Classifier.compare_model_types()
+Classifier.evaluate_model_type()
+Regressor = Modelling(REGRESSION, 'strength_increase_MPa', REGRESSION_FEATURES_, 'regression')
+Regressor.compare_model_types()
+Regressor.evaluate_model_type()
 
-    y_pred = optimal_model.predict(X_test)
-    if purpose == 'classification':
-        test_f1 = f1_score(y_test, y_pred, zero_division=0)
-        print(f"\nTest F1 : {test_f1:.3f}")
-        print("\nClassification report:")
-        print(classification_report(y_test, y_pred, zero_division=0))
-        print("Confusion matrix:")
-        print(confusion_matrix(y_test, y_pred))
-    elif purpose == 'regression':
-        mae = mean_absolute_error(y_test, y_pred)
-        rmse = np.sqrt(mean_squared_error(y_test, y_pred))
-        r2 = r2_score(y_test, y_pred)
-        print(f'Test MAE: {mae:.3f}')
-        print(f'Test RMSE: {rmse:.3f}')
-        print(f'Test R²: {r2:.3f}')
-    return optimal_model
-
-ORIGINAL_FEATURES = ['r_solvent_pm', 'structure_solvent', 'chi_solvent', 'valence_solvent', 
-                     'r_solute_pm', 'structure_solute', 'chi_solute', 'valence_solute', 
-                     'solute_at_pct', 'G_solvent_GPa', 'Tm_solvent_K', 'density_solvent_g_cm3']
-ENGINEERED_FEATURES = ['r_diff', 'chi_diff', 'valence_diff', 'structure_match']
-ALL_FEATURES = ORIGINAL_FEATURES + ENGINEERED_FEATURES
-
-optimal_model = best_model(dataset = FEATURES, 
-                           target = 'solid_solution',
-                           inputs = ALL_FEATURES,
-                           purpose = 'classification')
-
-optimal_model = best_model(dataset = FEATURES, 
-                           target = 'solid_solution',
-                           inputs = ORIGINAL_FEATURES,
-                           purpose = 'classification')
-
-REGRESSION_FEATURES = FEATURES[FEATURES['solid_solution'] == 1].copy()  
-
-optimal_model = best_model(dataset=REGRESSION_FEATURES,
-                           target='strength_increase_MPa',
-                           inputs = ORIGINAL_FEATURES,
-                           purpose = 'regression')
-optimal_model = best_model(dataset=REGRESSION_FEATURES,    
-                           target='strength_increase_MPa',
-                           inputs = ALL_FEATURES,
-                           purpose = 'regression')
+inputs = engineer_features(p_cand.data)
+predicted_classifications = p_cand.data.copy()
+predicted_classifications['solid_solution'] = Classifier.predict(inputs[CLASSIFICATION_FEATURES])
+predicted_classifications['solid_solution_probability'] = (Classifier.best_model.predict_proba(inputs[CLASSIFICATION_FEATURES])[:, 1])
+predicted_strength_increases = predicted_classifications[predicted_classifications['solid_solution'] == 1].copy()
+predicted_strength_increases['strength_increase_MPa'] = Regressor.predict(inputs.loc[predicted_strength_increases.index, REGRESSION_FEATURES_])
+predicted_strength_increases['performance_score'] = (predicted_strength_increases['strength_increase_MPa']*predicted_strength_increases['solid_solution_probability'])/predicted_strength_increases['density_solvent_g_cm3']
+recommendations = predicted_strength_increases[['candidate_id', 'solvent', 'solute', 'strength_increase_MPa', 'density_solvent_g_cm3', 'performance_score']].sort_values(by='performance_score', ascending=False).head(3)
+predicted_classifications
+predicted_strength_increases
+recommendations 
