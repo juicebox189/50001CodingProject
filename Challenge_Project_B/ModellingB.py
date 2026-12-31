@@ -3,7 +3,30 @@ import numpy as np
 import matplotlib
 matplotlib.use('QtAgg')
 import matplotlib.pyplot as plt
+
 import sklearn
+#Preprocessing
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+
+#Pipelines
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+
+#Models
+from sklearn.linear_model import LogisticRegression, LinearRegression, ElasticNet
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+from sklearn import svm
+from sklearn.svm import SVR
+from sklearn.dummy import DummyRegressor, DummyClassifier
+
+#Cross-validation and hyper-parameter tuning
+from sklearn.model_selection import GridSearchCV, KFold, StratifiedKFold, cross_val_score
+from sklearn.metrics import (f1_score, r2_score, mean_absolute_error, mean_squared_error,
+                             classification_report, confusion_matrix,
+                             roc_curve, auc, precision_recall_curve,average_precision_score)
 
 
 class Preprocessor:
@@ -266,40 +289,18 @@ p_cand.clean(
     ranges={'solute_at_pct': (0, 100)},
     id_column='candidate_id',
 )
-
-#Preprocessing
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
-
-#Pipelines
-from sklearn.model_selection import train_test_split
-from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-
-#Models
-from sklearn.linear_model import LogisticRegression, LinearRegression, ElasticNet
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
-from sklearn import svm
-from sklearn.svm import SVR
-from sklearn.dummy import DummyRegressor, DummyClassifier
-
-#Cross-validation and hyper-parameter tuning
-from sklearn.model_selection import GridSearchCV, KFold, StratifiedKFold, cross_val_score
-from sklearn.metrics import f1_score, r2_score, mean_absolute_error, mean_squared_error
-from sklearn.metrics import classification_report, confusion_matrix
-from sklearn.metrics import roc_curve, auc, precision_recall_curve,average_precision_score 
-
 CLASSIFICATION_MODELS = {
     'dummy_classifier': {
-    'model': DummyClassifier(strategy='most_frequent'),
+    'model': DummyClassifier(
+        strategy='stratified',
+        random_state=42),
     'parameters': {}},
 
     'logistic_regression': {
         'model': LogisticRegression(
             max_iter=2000,
-            class_weight='balanced'),
-
+            class_weight='balanced',
+            random_state=42),
         'parameters': {
             'classifier__C': [0.01, 0.1, 1, 10, 100]}},
 
@@ -307,7 +308,6 @@ CLASSIFICATION_MODELS = {
         'model': RandomForestClassifier(
             class_weight='balanced',
             random_state=42),
-
         'parameters': {
             'classifier__n_estimators': [50, 100, 200],
             'classifier__max_depth': [None, 5, 10],
@@ -317,18 +317,18 @@ CLASSIFICATION_MODELS = {
         'model': svm.SVC(
             kernel='rbf',
             gamma='scale',
-            class_weight='balanced'),
-
+            class_weight='balanced',
+            random_state=42),
         'parameters': {'classifier__C': [0.01, 0.1, 1, 10, 100, 1000]}},
 
     'kNN': {
         'model': KNeighborsClassifier(),
-
         'parameters': {'classifier__n_neighbors': [3, 5, 7, 9]}}}
 
 REGRESSION_MODELS = {
     'dummy_regressor': {
-    'model': DummyRegressor(strategy='mean'),
+    'model': DummyRegressor(
+        strategy='mean'),
     'parameters': {}},
 
     'linear_regression': {
@@ -336,7 +336,9 @@ REGRESSION_MODELS = {
         'parameters': {}},
 
     'elastic_net': {
-        'model': ElasticNet(max_iter=2000, random_state=42),
+        'model': ElasticNet(
+            max_iter=2000, 
+            random_state=42),
         'parameters': {
             'regressor__alpha': [0.01, 0.1, 1, 10, 100],
             'regressor__l1_ratio': [0.1, 0.25, 0.5, 0.75, 0.9]}},
@@ -345,19 +347,20 @@ REGRESSION_MODELS = {
         'model': KNeighborsRegressor(),
         'parameters': {
             'regressor__n_neighbors': [3, 5, 7, 9],
-            'regressor__weights': ['uniform', 'distance'],
-            'regressor__p': [1, 2]}},
+            'regressor__weights': ['uniform', 'distance']}},
 
     'random_forest': {
-        'model': RandomForestRegressor(random_state=42),
+        'model': RandomForestRegressor(
+            random_state=42),
         'parameters': {
             'regressor__n_estimators': [50, 100, 200],
             'regressor__max_depth': [None, 5, 10],
             'regressor__max_features': ['sqrt', 'log2', 0.5, 1.0]}},
 
     'svr': {
-        'model': SVR(kernel='rbf',
-                     gamma = 'scale'),
+        'model': SVR(
+            kernel='rbf',
+            gamma = 'scale'),
         'parameters': {
             'regressor__C': [0.1, 1, 10, 100, 1000],
             'regressor__epsilon': [0.01, 0.1, 0.5, 1]}}}
@@ -369,16 +372,13 @@ MODELLING_CONFIG = {
         'inner_cv': StratifiedKFold(
             n_splits=3,
             shuffle=True,
-            random_state=0
-        ),
+            random_state=42),
         'outer_cv': StratifiedKFold(
             n_splits=5,
             shuffle=True,
-            random_state=42
-        ),
+            random_state=42),
         'stratify': True,
-        'pipeline_step': 'classifier'
-    },
+        'pipeline_step': 'classifier'},
 
     'regression': {
         'models': REGRESSION_MODELS,
@@ -386,17 +386,13 @@ MODELLING_CONFIG = {
         'inner_cv': KFold(
             n_splits=3,
             shuffle=True,
-            random_state=0
-        ),
+            random_state=42),
         'outer_cv': KFold(
                     n_splits=5,
                     shuffle=True,
-                    random_state=42
-                ),
+                    random_state=42),
         'stratify': False,
-        'pipeline_step': 'regressor'
-    }
-}
+        'pipeline_step': 'regressor'}}
 
 class Modelling:
     def __init__(self, dataset: pd.DataFrame, target: str, inputs: list, purpose: str):
@@ -417,8 +413,8 @@ class Modelling:
             stratify = self.y if MODELLING_CONFIG[purpose]['stratify'] else None)
         
         self.results = {}
-        self.best_model = None
         self.best_model_type = None
+        self.best_model = None
 
     def create_preprocessor(self):
 
@@ -444,15 +440,15 @@ class Modelling:
 
     def create_model(self, model_name: str):
         return Pipeline([
-        ('preprocessor', self.create_preprocessor()),
-        (MODELLING_CONFIG[self.purpose]['pipeline_step'], MODELLING_CONFIG[self.purpose]['models'][model_name]['model'])])
+            ('preprocessor', self.create_preprocessor()),
+            (MODELLING_CONFIG[self.purpose]['pipeline_step'], MODELLING_CONFIG[self.purpose]['models'][model_name]['model'])])
     
     def tune_model(self, model: Pipeline, model_name: str):
         optimal = GridSearchCV(estimator=model, param_grid=MODELLING_CONFIG[self.purpose]['models'][model_name]['parameters'], scoring=MODELLING_CONFIG[self.purpose]['scoring'], cv=MODELLING_CONFIG[self.purpose]['inner_cv'], n_jobs=-1, refit=True)
         optimal.fit(self.X_train, self.y_train)
         return optimal, optimal.best_params_
 
-    def nested_cv(self, model, model_name):
+    def nested_cv(self, model: Pipeline, model_name: str):
         inner_cv = GridSearchCV(estimator=model, param_grid=MODELLING_CONFIG[self.purpose]['models'][model_name]['parameters'], scoring=MODELLING_CONFIG[self.purpose]['scoring'], cv=MODELLING_CONFIG[self.purpose]['inner_cv'], n_jobs=1, refit=True)
         outer_cv = cross_val_score(inner_cv, self.X_train, self.y_train, scoring=MODELLING_CONFIG[self.purpose]['scoring'], cv=MODELLING_CONFIG[self.purpose]['outer_cv'],n_jobs=-1)
         return outer_cv.mean(), outer_cv.std()
@@ -468,7 +464,7 @@ class Modelling:
                 'mean': mean_score,
                 'std': std_score}
 
-        print("All model scores:")
+        print(f"All CV model {MODELLING_CONFIG[self.purpose]['scoring']} scores:")
         for name, scores in results.items():
             print(f"{name}: {scores['mean']:.3f} ± {scores['std']:.3f}")
 
@@ -512,6 +508,7 @@ class Modelling:
         ax.set_xlabel("Actual increase")
         ax.set_ylabel("Predicted increase")
         ax.plot([self.y_test.min(), self.y_test.max()], [self.y_test.min(), self.y_test.max()], 'k--')
+        ax.set_title('Parity Plot')
         plt.show(block=False)
         residuals = self.y_test - y_pred
         fig, ax = plt.subplots(figsize=(5, 4.5))
@@ -519,6 +516,7 @@ class Modelling:
         ax.set_xlabel("Predicted Values")
         ax.set_ylabel("Residuals")
         ax.axhline(y=0, color='black', linestyle='--', linewidth=1.5)
+        ax.set_title('Residual Plot')
         plt.show(block=False)
         return
 
@@ -528,12 +526,25 @@ class Modelling:
             raise ValueError("No model speficied or stored. Choose a model or run compare_models() first.")
         elif model_type is None and self.best_model_type is not None:
             model_type = self.best_model_type
+
         model = self.create_model(model_type)
         optimised_model, optimised_parameters = self.tune_model(model, model_type)
         self.best_model = optimised_model
+   
+        feature_names = (optimised_model.best_estimator_.named_steps['preprocessor'].get_feature_names_out())
+        coefficients = None
+        intercept = None
+        if hasattr(optimised_model.best_estimator_[-1], 'coef_'):
+            coefficients = pd.DataFrame({
+                'Feature': feature_names,
+                'Coefficient': optimised_model.best_estimator_[-1].coef_.flatten()})
+            intercept = optimised_model.best_estimator_[-1].intercept_
+
         print(f'Model type evaluated: {model_type}')
         print(f"Selected parameters: {optimised_parameters}")
-        print(f"Mean score: {optimised_model.best_score_:.3f}")   
+        print(f"Chosen coefficients: {coefficients}")   
+        print(f"Intercept: {intercept}")    
+        print(f"Mean score: {optimised_model.best_score_:.3f}")
 
         y_pred = optimised_model.predict(self.X_test)
         if self.purpose == 'classification':
@@ -555,16 +566,13 @@ class Modelling:
         return
 
     def predict(self, X: pd.DataFrame, model_type: str = None):
-
-        if model_type is None:
-            if self.best_model is None:
+        if model_type is None and self.best_model is None:
                 raise ValueError("No fitted model available.")
+        elif model_type is None and self.best_model is not None:
             model = self.best_model
-
         else:
             model = self.create_model(model_type)
             model, parameters = self.tune_model(model, model_type)
-
         return model.predict(X)
 
 #Adding engineered features
@@ -604,13 +612,16 @@ Regressor.compare_model_types()
 Regressor.evaluate_model_type()
 
 inputs = engineer_features(p_cand.data)
+
 predicted_classifications = p_cand.data.copy()
 predicted_classifications['solid_solution'] = Classifier.predict(inputs[CLASSIFICATION_FEATURES])
 predicted_classifications['solid_solution_probability'] = (Classifier.best_model.predict_proba(inputs[CLASSIFICATION_FEATURES])[:, 1])
+
 predicted_strength_increases = predicted_classifications[predicted_classifications['solid_solution'] == 1].copy()
 predicted_strength_increases['strength_increase_MPa'] = Regressor.predict(inputs.loc[predicted_strength_increases.index, REGRESSION_FEATURES_])
 predicted_strength_increases['performance_score'] = (predicted_strength_increases['strength_increase_MPa']*predicted_strength_increases['solid_solution_probability'])/predicted_strength_increases['density_solvent_g_cm3']
+
 recommendations = predicted_strength_increases[['candidate_id', 'solvent', 'solute', 'strength_increase_MPa', 'density_solvent_g_cm3', 'performance_score']].sort_values(by='performance_score', ascending=False).head(3)
-predicted_classifications
+predicted_classifications.head(3)
 predicted_strength_increases
-recommendations 
+recommendations
